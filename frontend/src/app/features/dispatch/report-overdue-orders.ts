@@ -6,6 +6,7 @@ import {ReportOrderOutcomeDto} from '../../core/services/dispatch-api.models';
  * Missing completion evidence on a COMPLETED order is unknown, not an incident.
  */
 export function isOverdueUnsettledOrder(row: ReportOrderOutcomeDto): boolean {
+  if (row.overdueException) return true;
   if (!row.due || row.noSignature) return false;
   const cutoff = row.windowEnd ?? `${row.date}T24:00:00`;
   if (row.delivered) return !!row.deliveredAt && row.deliveredAt > cutoff;

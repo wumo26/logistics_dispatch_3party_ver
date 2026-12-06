@@ -13,6 +13,8 @@ public class MileageLogResponse {
     private LocalDate date;
     private Integer startOdometer;
     private Integer endOdometer;
+    private Double gpsStartOdometerKm;
+    private Double gpsEndOdometerKm;
     private String startMileagePhotoUrl;
     private String endMileagePhotoUrl;
     private LocalDateTime startTime;
@@ -48,6 +50,12 @@ public class MileageLogResponse {
 
     public Integer getEndOdometer() { return endOdometer; }
     public void setEndOdometer(Integer endOdometer) { this.endOdometer = endOdometer; }
+
+    public Double getGpsStartOdometerKm() { return gpsStartOdometerKm; }
+    public void setGpsStartOdometerKm(Double gpsStartOdometerKm) { this.gpsStartOdometerKm = gpsStartOdometerKm; }
+
+    public Double getGpsEndOdometerKm() { return gpsEndOdometerKm; }
+    public void setGpsEndOdometerKm(Double gpsEndOdometerKm) { this.gpsEndOdometerKm = gpsEndOdometerKm; }
 
     public String getStartMileagePhotoUrl() { return startMileagePhotoUrl; }
     public void setStartMileagePhotoUrl(String startMileagePhotoUrl) {

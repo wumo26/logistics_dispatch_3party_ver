@@ -95,8 +95,18 @@
         >
           <span class="attendance-drawer-grip" aria-hidden="true"></span>
           <span class="attendance-drawer-summary">
-            <small>出勤狀態 · {{ attendance()?.gpsAllowed ? 'GPS 回報中' : 'GPS 已停止' }}</small>
-            <strong>{{ statusLabel() }}</strong>
+            @if (isNavigating() && isNearNavigationDestination()) {
+              <small>{{ returnToWarehouse() ? '已到出發倉庫附近' : '已到門市附近' }}</small>
+            } @else if (isNavigating() && navigationRouteState() === 'loading') {
+              <small>正在重新規劃路線…</small>
+            } @else if (isNavigating() && navigationRouteState() === 'error') {
+              <small>暫時無法更新路線</small>
+            } @else if (returnToWarehouse()) {
+              <small>返回出發倉庫</small>
+            } @else {
+              <small>出勤狀態 · {{ gpsStatus().label }}</small>
+            }
+            <strong>{{ returnToWarehouse() ? destinationName() : statusLabel() }}</strong>
           </span>
           @if (isAttendanceSheetExpanded()) {
             <mat-icon aria-hidden="true">keyboard_arrow_down</mat-icon>
@@ -110,16 +120,13 @@
             <p class="eyebrow">出勤狀態</p>
             <h2 id="attendance-title">{{ statusLabel() }}</h2>
           </div>
-          @if (attendance()?.gpsAllowed) {
-            <span class="gps-status is-active"
-            ><mat-icon aria-hidden="true">location_on</mat-icon> GPS 回報中</span
-            >
-          } @else {
-            <span class="gps-status">GPS 已停止</span>
-          }
+          <span class="gps-status" [class.is-active]="gpsStatus().active">
+            @if (gpsStatus().active) { <mat-icon aria-hidden="true">location_on</mat-icon> }
+            {{ gpsStatus().label }}
+          </span>
         </div>
 
-        <div class="route-summary" aria-label="配送路線狀態">
+        <div class="route-summary" aria-label="導航路線狀態">
           <div class="route-stop">
             <span class="route-marker is-current" aria-hidden="true">A</span>
             <span>
@@ -128,17 +135,24 @@
             </span>
           </div>
           <span class="route-connector" aria-hidden="true"></span>
-          <div class="route-stop" [class.is-pending]="!selectedTask()">
+          <div class="route-stop" [class.is-pending]="!selectedTask() && !returnToWarehouse()">
             <span class="route-marker" aria-hidden="true">B</span>
             <span>
-              <strong>下一送達點</strong>
+              <strong>{{ returnToWarehouse() ? '返回出發倉庫' : '下一送達點' }}</strong>
               <small>{{ destinationName() }}</small>
             </span>
           </div>
         </div>
 
-        @if (hasNavigationDestination()) {
-          @if (navigationRouteState() === 'waiting-location') {
+        @if (navigationNeedsInspection()) {
+          <p class="destination-copy">出車安全檢查通過後即可導航。</p>
+          <button type="button" class="outline-action" (click)="openTodayTasks()">前往今日任務</button>
+        } @else if (hasNavigationDestination()) {
+          @if (isNearNavigationDestination()) {
+            <p class="navigation-route-detail">
+              {{ nearDestinationMessage() }}
+            </p>
+          } @else if (navigationRouteState() === 'waiting-location') {
             <p class="navigation-route-detail">取得目前位置後會自動顯示導航路線。</p>
           } @else if (navigationRouteState() === 'loading') {
             <p class="navigation-route-detail">正在規劃道路路線...</p>
@@ -155,15 +169,15 @@
           type="button"
           [class]="isNavigating() ? 'danger-action' : 'primary-action'"
           (click)="isNavigating() ? stopNavigation() : startNavigation()"
-          [disabled]="!isNavigating() && navigationRouteState() !== 'ready'"
+          [disabled]="!isNavigating() && (navigationNeedsInspection() || navigationRouteState() !== 'ready')"
         >
-          {{ isNavigating() ? '結束導航' : '開始導航' }}
+          {{ isNavigating() ? '結束導航' : returnToWarehouse() ? '開始返回導航' : '開始導航' }}
         </button>
 
         @if (attendanceViewState() === 'loading') {
           <p class="sheet-copy">正在取得今日出勤狀態...</p>
         } @else if (attendanceViewState() === 'error') {
-          <p class="sheet-copy">今日出勤資料暫時無法取得。</p>
+          <p class="sheet-copy">{{ attendanceError() ?? '今日出勤資料暫時無法取得。' }}</p>
           <button type="button" class="outline-action" (click)="refreshAttendance()">
             重新取得狀態
           </button>
@@ -190,7 +204,7 @@
             </span>
             <span class="attendance-meta-status">
               <small>定位</small>
-              <strong>{{ gpsTracking.lastUploadedAt() ? '已回報' : '等待定位' }}</strong>
+              <strong>{{ gpsStatus().label }}</strong>
             </span>
             @if (todayAttendance.punctualityStatus) {
               <span class="attendance-meta-status">
@@ -199,6 +213,11 @@
               </span>
             }
           </div>
+          @if (todayAttendance.gpsAllowed) {
+            @if (gpsTracking.locationError(); as locationError) {
+              <p class="sheet-copy" role="status">{{ locationError }}</p>
+            }
+          }
 
           @if (todayAttendance.status === 'WORKING' || todayAttendance.status === 'OVERTIME') {
             <div class="attendance-actions">
@@ -218,9 +237,12 @@
                 [disabled]="isSubmitting()"
               >
                 <mat-icon aria-hidden="true">stop_circle</mat-icon>
-                下班
+                下班打卡
               </button>
             </div>
+            @if (hasOpenMileage()) {
+              <p class="sheet-copy">本趟已登記出車，請先在「今日里程」按收車，再下班打卡。</p>
+            }
           } @else if (todayAttendance.status === 'ON_BREAK') {
             <div class="break-status">
               <span>休息倒數</span>
@@ -229,6 +251,9 @@
           } @else {
             <p class="sheet-copy">今日已完成下班打卡，定位上傳已停止。</p>
           }
+        }
+        @if (attendanceActionError(); as actionError) {
+          <p class="mileage-feedback is-error" role="alert">{{ actionError }}</p>
         }
 
         <section class="mileage-panel mileage-panel--drawer" aria-labelledby="mileage-title">
@@ -239,26 +264,24 @@
             </div>
             <mat-icon aria-hidden="true">speed</mat-icon>
           </div>
-          <p>上班後記錄出車里程，下班前記錄收車里程。點交前請在「今日任務」完成安全檢查。</p>
+          <p>出車前請在「今日任務」完成安全檢查。行駛里程由 GPS 自動結算。</p>
+          @let mileage = todayMileage();
+          @let usesGps = mileage?.gpsStartOdometerKm != null;
+          @let pending = mileage && isMileageSettlementPending(mileage);
           <div class="mileage-form-row">
             <label>
-              <span>出車表讀數（km）</span>
+              <span>出車累計</span>
               <input
-                type="number"
-                inputmode="numeric"
-                min="0"
-                step="1"
-                placeholder="例如 18400"
-                [value]="startMileageReading()"
-                (input)="updateStartMileage($event)"
-                [disabled]="!canRecordMileage() || isMileageSubmitting()"
+                type="text"
+                readonly
+                [value]="formatMileageKm(mileage?.gpsStartOdometerKm ?? mileage?.startOdometer ?? mileage?.vehicleCumulativeMileageKm)"
               />
             </label>
             <button
               type="button"
               class="mileage-start-button"
               (click)="submitStartMileage()"
-              [disabled]="!canRecordMileage() || isMileageSubmitting()"
+              [disabled]="!canStartMileage()"
             >
               <mat-icon aria-hidden="true">play_arrow</mat-icon>
               出車
@@ -266,45 +289,39 @@
           </div>
           <div class="mileage-form-row">
             <label>
-              <span>收車表讀數（km）</span>
+              <span>收車累計</span>
               <input
-                type="number"
-                inputmode="numeric"
-                min="0"
-                step="1"
-                placeholder="例如 18438"
-                [value]="endMileageReading()"
-                (input)="updateEndMileage($event)"
-                [disabled]="!canRecordMileage() || isMileageSubmitting()"
+                type="text"
+                readonly
+                [value]="usesGps && pending ? '待結算' : formatMileageKm(usesGps ? mileage?.gpsEndOdometerKm : mileage?.endOdometer)"
               />
             </label>
             <button
               type="button"
               class="mileage-end-button"
               (click)="submitEndMileage()"
-              [disabled]="!canRecordMileage() || isMileageSubmitting()"
+              [disabled]="!canEndMileage()"
             >
               <mat-icon aria-hidden="true">stop_circle</mat-icon>
               收車
             </button>
           </div>
-          <button
-            type="button"
-            class="outline-action mileage-recalculate-button"
-            (click)="recalculateMileage()"
-            [disabled]="isMileageSubmitting()"
-          >
-            <mat-icon aria-hidden="true">sync</mat-icon>
-            依 GPS 重新結算
-          </button>
-          @if (!canRecordMileage()) {
-            <small class="mileage-note">上班或加班期間才能登記；休息與下班狀態不會送出里程。</small>
+          @if (mileage?.startTime) {
+            <p class="mileage-note" aria-live="polite">
+              本趟里程
+              <strong>{{ usesGps && pending ? '待結算' : formatMileageKm(mileage.gpsDistanceKm ?? mileage.actualDistance) }}</strong>
+            </p>
+          }
+          @if (mileage === undefined && !mileageError()) {
+            <small class="mileage-note">正在載入今日里程。</small>
+          } @else if (!canRecordMileage()) {
+            <small class="mileage-note">上班或加班期間可登記出車和收車。</small>
           }
           @if (mileageMessage()) {
-            <p class="mileage-feedback is-success">{{ mileageMessage() }}</p>
+            <p class="mileage-feedback is-success" role="status">{{ mileageMessage() }}</p>
           }
           @if (mileageError()) {
-            <p class="mileage-feedback is-error">{{ mileageError() }}</p>
+            <p class="mileage-feedback is-error" role="alert">{{ mileageError() }}</p>
           }
         </section>
         </div>
@@ -341,6 +358,21 @@
         @if (isTodaySelected() && taskActionError()) {
           <p class="task-feedback is-error">{{ taskActionError() }}</p>
         }
+        @if (isTodaySelected() && returnToWarehouse(); as destination) {
+          <article class="task-route-card task-return-card">
+            <header class="task-route-heading">
+              <div>
+                <p>返回出發倉庫</p>
+                <h2>{{ destination.warehouse.name }}</h2>
+                <small>{{ destination.warehouse.address }}</small>
+              </div>
+            </header>
+            <button type="button" class="primary-action" (click)="openNavigationMap()">
+              <mat-icon aria-hidden="true">near_me</mat-icon>
+              開啟返回路線
+            </button>
+          </article>
+        }
         @if (visibleTaskViewState() === 'loading') {
           <div class="empty-state">
             <mat-icon aria-hidden="true">format_list_bulleted</mat-icon>
@@ -353,11 +385,13 @@
             <p>{{ visibleTaskError() }}</p>
           </div>
         } @else if (visibleTaskViewState() === 'empty') {
-          <div class="empty-state">
-            <mat-icon aria-hidden="true">format_list_bulleted</mat-icon>
-            <h2>所選日期沒有已發布任務</h2>
-            <p>主管發布路線後，該日任務會顯示在這裡。</p>
-          </div>
+          @if (!isTodaySelected() || !returnToWarehouse()) {
+            <div class="empty-state">
+              <mat-icon aria-hidden="true">format_list_bulleted</mat-icon>
+              <h2>所選日期沒有已發布任務</h2>
+              <p>主管發布路線後，該日任務會顯示在這裡。</p>
+            </div>
+          }
         } @else if (isTodaySelected()) {
           @if (todayTasks(); as tasks) {
           <div class="task-route-list">
@@ -375,7 +409,7 @@
                   {{ route.stopCount }} 個站點 · {{ route.totalBoxes }} 箱
                   @if (route.status === 'DRAFT') { · 已撤回發布，請繼續處理已接貨的訂單 }
                 </p>
-                <app-pre-trip-check [route]="route" (passedChange)="setInspectionReady(route.routeId, $event)" />
+                <app-pre-trip-check [route]="route" (passedChange)="setInspectionReady(route, $event)" />
                 <ol class="task-stop-list">
                   @for (stop of route.stops; track stop.orderId) {
                     <li
@@ -387,9 +421,6 @@
                         <strong>{{ stop.storeName }}</strong>
                         <small>{{ stop.address }}</small>
                         <span>
-                          {{ stop.expectedBoxCount }} 箱@if (stop.receivingStart && stop.receivingEnd) {
-                          · {{ formatTime(stop.receivingStart) }} - {{ formatTime(stop.receivingEnd) }}
-                        }
                           {{ stop.expectedBoxCount }} 箱
                           @if (stop.receivingStart && stop.receivingEnd) {
                             · {{ formatTime(stop.receivingStart) }} -
@@ -405,33 +436,22 @@
                           type="button"
                           class="task-navigation-button"
                           (click)="selectTaskForNavigation(route, stop)"
-                          [disabled]="!canNavigate(stop)"
-                          [title]="
-                            canNavigate(stop)
-                              ? '在地圖顯示並開始導航'
-                              : '此站點尚未設定座標'
-                          "
+                          [disabled]="!canNavigate(route, stop)"
+                          [title]="!route.preTripPassed ? '請先完成出車安全檢查'
+                            : canNavigate(route, stop) ? '在地圖顯示並開始導航' : '此站點尚未設定座標'"
                         >
                           <mat-icon aria-hidden="true">near_me</mat-icon>
-                          <span>{{ canNavigate(stop) ? '導航' : '無座標' }}</span>
+                          <span>{{ !route.preTripPassed ? '檢查後可導航' : canNavigate(route, stop) ? '導航' : '無座標' }}</span>
                         </button>
-                        @if (canLoad(stop)) {
-                          <button
-                            type="button"
-                            class="task-loading-button"
-                            (click)="openLoadingAction(stop)"
-                            [disabled]="isTaskSubmitting() || !inspectionReady()[route.routeId]"
-                            [title]="inspectionReady()[route.routeId] ? '開始倉庫點交' : '請先完成點交前安全檢查'"
-                          >
-                            <mat-icon aria-hidden="true">fact_check</mat-icon>
-                            <span>點交</span>
-                          </button>
-                        } @else if (canMarkArrived(stop)) {
+                        @if (canMarkArrived(stop)) {
                           <button
                             type="button"
                             class="task-arrive-button"
                             (click)="arriveAtStop(stop)"
-                            [disabled]="isTaskSubmitting()"
+                            [disabled]="isTaskSubmitting()
+                              || (stop.orderStatus === 'CONFIRMED' && !route.preTripPassed)"
+                            [title]="stop.orderStatus === 'CONFIRMED' && !route.preTripPassed
+                              ? '請先完成出車安全檢查' : '登記抵達門市'"
                           >
                             <mat-icon aria-hidden="true">location_on</mat-icon>
                             <span>{{ isTaskSubmitting() ? '處理中' : '抵達' }}</span>
@@ -444,126 +464,69 @@
                             [disabled]="isTaskSubmitting()"
                           >
                             <mat-icon aria-hidden="true">inventory_2</mat-icon>
-                            <span>交貨</span>
+                            <span>門市驗收</span>
                           </button>
                         }
                       </div>
-                        @if (isLoadingActionOpen(stop)) {
-                          <section class="delivery-action-panel" aria-label="倉庫點交">
-                            <p>應點 {{ stop.expectedBoxCount }} 箱。請清點已裝上車、外箱完好的箱數。</p>
-                          @if (stop.items.length > 0) {
-                            <section class="loading-item-list" aria-label="商品逐項點交">
-                              <header><strong>商品明細</strong><span>每項都要勾選與實點</span></header>
-                              @for (item of stop.items; track item.id) {
-                                <article>
-                                  <label class="loading-item-check">
-                                    <input
-                                      type="checkbox"
-                                      [checked]="loadingItemForm(item.id).checked"
-                                      [disabled]="isTaskSubmitting()"
-                                      (change)="updateLoadingItemChecked(item.id, $event)"
-                                    />
-                                    <span>
-                                      <strong>{{ item.itemName }}</strong>
-                                      <small>
-                                        @if (item.productCode) { {{ item.productCode }} · }
-                                        應到 {{ item.expectedQuantity }} {{ item.unit }}
-                                      </small>
-                                    </span>
-                                  </label>
-                                  <label>
-                                    <span>實點數量</span>
-                                    <input
-                                      type="number"
-                                      inputmode="numeric"
-                                      min="0"
-                                      step="1"
-                                      [max]="item.expectedQuantity"
-                                      [value]="loadingItemForm(item.id).loadedQuantity"
-                                      [disabled]="isTaskSubmitting()"
-                                      (input)="updateLoadingItemQuantity(item.id, $event)"
-                                    />
-                                  </label>
-                                  <label class="loading-item-note">
-                                    <span>商品備註</span>
-                                    <input
-                                      type="text"
-                                      maxlength="255"
-                                      placeholder="選填"
-                                      [value]="loadingItemForm(item.id).notes"
-                                      [disabled]="isTaskSubmitting()"
-                                      (input)="updateLoadingItemNotes(item.id, $event)"
-                                    />
-                                  </label>
-                                </article>
-                              }
-                            </section>
-                          }
+                      @if (isDeliveryActionOpen(stop)) {
+                        <section class="delivery-action-panel" aria-label="門市驗收">
+                          <p>預計 {{ stop.expectedBoxCount }} 箱。請依門市店員的清點結果登記。</p>
                           <label>
-                            <span>實點箱數</span>
+                            <span>門市實收箱數（含毀損箱）</span>
                             <input
+                              #receivedCount
                               type="number"
                               inputmode="numeric"
                               min="0"
                               step="1"
                               [max]="stop.expectedBoxCount"
-                              [value]="loadingBoxCount()"
+                              [value]="receivedBoxCount()"
                               [disabled]="isTaskSubmitting()"
-                              (input)="updateLoadingBoxCount($event)"
+                              (input)="receivedBoxCount.set(receivedCount.value)"
                             />
                           </label>
                           <label>
-                            <span>備註（選填）</span>
-                            <textarea
-                              rows="2"
-                              maxlength="500"
-                              placeholder="例如少了哪一箱、外箱破損"
-                              [value]="loadingNotes()"
+                            <span>其中毀損箱數</span>
+                            <input
+                              #damagedCount
+                              type="number"
+                              inputmode="numeric"
+                              min="0"
+                              step="1"
+                              [value]="damagedBoxCount()"
                               [disabled]="isTaskSubmitting()"
-                              (input)="updateLoadingNotes($event)"
-                            ></textarea>
+                              (input)="damagedBoxCount.set(damagedCount.value)"
+                            />
                           </label>
-                          @if (loadingMismatchPending()) {
-                            <p class="task-feedback is-error">
-                              實點內容與訂單不符。
-                              送出後這張單今天不配送，會建立異常單和明日補送單。請再點一次，確定再送出。
-                            </p>
-                          }
-                          <div class="delivery-action-buttons">
-                            <button
-                              type="button"
-                              class="delivery-complete-button"
-                              (click)="submitLoading(stop)"
-                              [disabled]="isTaskSubmitting()"
-                            >
-                              <mat-icon aria-hidden="true">fact_check</mat-icon>
-                              {{
-                                isTaskSubmitting()
-                                  ? '處理中...'
-                                  : loadingMismatchPending()
-                                    ? '確定送出'
-                                    : '確認點交'
-                              }}
-                            </button>
-                            <button
-                              type="button"
-                              class="delivery-cancel-button"
-                              (click)="closeLoadingAction()"
-                            >
-                              取消
-                            </button>
-                          </div>
-                        </section>
-                      }
-                      @if (isDeliveryActionOpen(stop)) {
-                        <section class="delivery-action-panel" aria-label="交貨處理">
-                          <p>預計 {{ stop.expectedBoxCount }} 箱。請確認現場交貨結果。</p>
                           <label>
-                            <span>備註（選填）</span>
+                            <span>門市要求補送箱數（選填）</span>
+                            <input
+                              #replacementCount
+                              type="number"
+                              inputmode="numeric"
+                              min="0"
+                              step="1"
+                              [value]="replacementBoxCount()"
+                              [disabled]="isTaskSubmitting()"
+                              (input)="replacementBoxCount.set(replacementCount.value)"
+                            />
+                          </label>
+                          <label class="delivery-contents-shortage">
+                            <input
+                              #contentsCheck
+                              type="checkbox"
+                              [checked]="contentsShortage()"
+                              [disabled]="isTaskSubmitting()"
+                              (change)="contentsShortage.set(contentsCheck.checked)"
+                            />
+                            <span>箱內商品短少</span>
+                          </label>
+                          <label>
+                            <span>{{ contentsShortage() ? '短少品項與數量' : '備註（選填）' }}</span>
                             <textarea
                               rows="2"
                               maxlength="500"
-                              placeholder="例如收貨人、現場狀況"
+                              placeholder="例如收貨人、短少品項、毀損情形"
                               [value]="deliveryNotes()"
                               (input)="updateDeliveryNotes($event)"
                             ></textarea>
@@ -588,7 +551,7 @@
                               [disabled]="isTaskSubmitting()"
                             >
                               <mat-icon aria-hidden="true">check_circle</mat-icon>
-                              {{ isTaskSubmitting() ? '處理中...' : '確認交貨' }}
+                              {{ isTaskSubmitting() ? '處理中...' : '登記驗收' }}
                             </button>
                             <button
                               type="button"
@@ -606,7 +569,7 @@
                               [disabled]="isTaskSubmitting()"
                             >
                               <mat-icon aria-hidden="true">report_problem</mat-icon>
-                              貨況異常
+                              其他異常
                             </button>
                             <button
                               type="button"
@@ -622,7 +585,7 @@
                               <textarea
                                 rows="3"
                                 maxlength="1000"
-                                placeholder="例如貨物短少、外箱破損或現場無法交付的原因"
+                                placeholder="例如門市拒收或現場無法交付的原因"
                                 [value]="deliveryExceptionDescription()"
                                 [disabled]="isTaskSubmitting()"
                                 (input)="updateDeliveryExceptionDescription($event)"
@@ -712,7 +675,8 @@
           }
           <app-schedule-leave-composer #calendarLeaveComposer
             [month]="scheduleMonth()" [shifts]="publishedShifts()"
-            [scheduleReady]="scheduleViewState() === 'ready'"
+            [scheduleReady]="scheduleViewState() === 'ready' || scheduleViewState() === 'empty'"
+            [todayClockedIn]="!!attendance()?.clockInAt"
             [requests]="leaveRequests()" [requestsLoading]="isLeaveListLoading()" [requestsAvailable]="leaveListAvailable()"
             (calendarChange)="refreshScheduleCalendar()" (goToToday)="showScheduleToday()"
             (submitted)="applyCalendarLeaves($event)" />
@@ -723,7 +687,7 @@
         } @else if (scheduleViewState() === 'error') {
           <p class="schedule-state is-error">{{ scheduleError() }}</p>
         } @else if (scheduleViewState() === 'empty') {
-          <p class="schedule-state">這個月沒有已發布班表，主管發布後會顯示在月曆上。</p>
+          <p class="schedule-state">這個月尚未發布班表，可先用上方「排假」申請未來日期。</p>
         } @else {
           <!-- 點選那天的班次明細；沿用原本清單的一列樣式 -->
           <div class="shift-list">

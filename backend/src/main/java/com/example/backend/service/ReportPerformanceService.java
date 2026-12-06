@@ -40,6 +40,7 @@ public class ReportPerformanceService {
         Map<Long, VehiclesEntity> vehicleById = vehicles.findAll().stream().collect(Collectors.toMap(VehiclesEntity::getId, Function.identity()));
         Map<Long, String> names = warehouses.findAll().stream().collect(Collectors.toMap(WarehousesEntity::getId, WarehousesEntity::getName));
         Map<Long, List<DriverLeaveRequestsEntity>> approvedLeaves = reads.approvedLeaves(range.getFrom(), range.getTo()).stream()
+                .filter(leave -> leave.getDriverShiftId() != null)
                 .collect(Collectors.groupingBy(DriverLeaveRequestsEntity::getDriverShiftId));
         ReportResponses.Attendance attendanceReport = vehicleIds == null
                 ? reports.attendance(range, driverId) : vehicleIds.size() == 1
@@ -54,15 +55,7 @@ public class ReportPerformanceService {
             Long wh = driver == null ? null : driver.getWarehouseId();
             List<DriverLeaveRequestsEntity> leaves = approvedLeaves.getOrDefault(row.getShiftId(), List.of());
             boolean excused = leaves.stream().anyMatch(leave -> Boolean.TRUE.equals(leave.getFullDay()));
-            LocalDateTime expected = row.getScheduledStartAt();
-            // An approved partial leave covering the start moves the expected arrival time, not the roster.
-            for (var leave : leaves.stream().filter(l -> !Boolean.TRUE.equals(l.getFullDay())
-                    && l.getLeaveStart() != null && l.getLeaveEnd() != null).sorted(Comparator.comparing(DriverLeaveRequestsEntity::getLeaveStart)).toList()) {
-                LocalDateTime from = row.getWorkDate().atTime(leave.getLeaveStart());
-                LocalDateTime to = row.getWorkDate().atTime(leave.getLeaveEnd());
-                if (!to.isAfter(from)) to = to.plusDays(1);
-                if (expected != null && !from.isAfter(expected) && to.isAfter(expected)) expected = to;
-            }
+            LocalDateTime expected = ApprovedLeaveStart.adjust(row.getScheduledStartAt(), leaves).expectedStart();
             boolean invalid = expected == null || row.getScheduledEndAt() == null;
             boolean due = !excused && !invalid && !now.isBefore(expected);
             LocalDateTime in = row.getClockInAt(), out = row.getClockOutAt();

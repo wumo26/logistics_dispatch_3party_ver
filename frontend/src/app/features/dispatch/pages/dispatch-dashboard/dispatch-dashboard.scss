@@ -99,6 +99,21 @@
   min-width: 0;
 }
 
+.map-gps-status {
+  position: absolute;
+  z-index: 2;
+  bottom: 14px;
+  left: 14px;
+  max-width: calc(100% - 100px);
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid rgb(203 221 214 / 92%);
+  border-radius: 6px;
+  color: #173129;
+  background: rgb(250 253 251 / 94%);
+  font-size: 0.8125rem;
+}
+
 // 圖層選單固定在地圖右上；內容沿用地圖上的淺色控制面板。
 .map-layer-menu {
   position: absolute;
@@ -889,62 +904,9 @@
   }
 }
 
-.dispatch-day-pending {
-  padding: 0.1rem 0.4rem;
-  border-radius: 999px;
-  background: rgb(218 159 54 / 16%);
-  color: #e4a74d;
-  font-size: 0.625rem;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .dispatch-day-card {
     transition: none;
-  }
-}
-
-/* ── 待排單：待確認的單 ─────────────────────────────────── */
-.pending-group {
-  display: grid;
-  gap: 0.375rem;
-  margin-bottom: 0.75rem;
-  padding-bottom: 0.75rem;
-  border-bottom: 1px solid var(--border);
-
-  h5 {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin: 0;
-    color: var(--muted);
-    font-size: 0.75rem;
-  }
-}
-
-.pending-order-card {
-  cursor: default;
-
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-  }
-}
-
-.pending-confirm-button {
-  padding: 0.2rem 0.6rem;
-  border: 1px solid var(--accent);
-  border-radius: 5px;
-  background: transparent;
-  color: var(--accent);
-  cursor: pointer;
-  font: inherit;
-  font-size: 0.6875rem;
-
-  &:disabled {
-    cursor: wait;
-    opacity: 0.6;
   }
 }
 
@@ -1060,11 +1022,17 @@
 
 .published-order-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.375rem;
   margin-top: 0.625rem;
+
+  &:empty {
+    display: none;
+  }
 }
 
 .published-order-card {
+  min-width: 0;
   padding: 0.5rem;
   border: 1px solid var(--border);
   border-radius: 5px;
@@ -1092,13 +1060,17 @@
 
   em {
     flex: 0 0 auto;
+    max-width: 45%;
+    overflow-wrap: anywhere;
     color: var(--muted);
     font-size: 0.625rem;
     font-style: normal;
+    text-align: end;
   }
 
   p {
     margin: 0.25rem 0 0;
+    overflow-wrap: anywhere;
     color: var(--muted);
     font-size: 0.6875rem;
   }

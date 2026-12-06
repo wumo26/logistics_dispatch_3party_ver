@@ -33,6 +33,9 @@ import org.springframework.context.ApplicationEventPublisher;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.DayOfWeek;
+import java.time.ZoneId;
+import java.time.temporal.TemporalAdjusters;
 import java.util.List;
 import java.util.Optional;
 
@@ -80,7 +83,10 @@ class DriverLeaveRequestServiceTest {
         driver.setId(1L);
         driver.setName("王司機");
         driver.setIsActive(true);
+        driver.setWorkStart(LocalTime.of(8, 0));
+        driver.setWorkEnd(LocalTime.of(17, 0));
         when(driversDAO.findById(1L)).thenReturn(Optional.of(driver));
+        when(driversDAO.findForScheduleUpdate(1L)).thenReturn(Optional.of(driver));
         when(adminUsersDAO.existsById(7L)).thenReturn(true);
 
         shift = new DriverShiftsEntity();
@@ -411,6 +417,7 @@ class DriverLeaveRequestServiceTest {
         assertEquals(2, response.get(0).workDates().size());
         assertEquals(LeaveType.SICK, response.get(0).leaveType());
         assertEquals(LeaveType.ANNUAL, response.get(1).leaveType());
+        assertTrue(response.stream().flatMap(batch -> batch.items().stream()).allMatch(item -> item.fullDay()));
         assertNotEquals(response.get(0).batchId(), response.get(1).batchId());
         verify(requestsDAO, times(3)).save(any(DriverLeaveRequestsEntity.class));
     }
@@ -428,6 +435,7 @@ class DriverLeaveRequestServiceTest {
         second.setWorkDate(workDate.plusDays(1));
         DriverShiftsEntity secondShift = publishedWorkShift(11L, workDate.plusDays(1));
         when(shiftsDAO.findById(11L)).thenReturn(Optional.of(secondShift));
+        when(requestsDAO.findDriverIdForBatch("batch-001")).thenReturn(Optional.of(1L));
         when(requestsDAO.findBatchForUpdate("batch-001")).thenReturn(List.of(first, second));
 
         var response = service.approveBatch(
@@ -438,6 +446,96 @@ class DriverLeaveRequestServiceTest {
         assertEquals("人力已安排完成", first.getDecisionReason());
         assertEquals(2, response.workDates().size());
         verify(scheduleService, times(2)).markLeave(any(), any(), any());
+    }
+
+    @Test
+    void 部分時段可在建班表前申請及核准並保留實際時間() {
+        LocalDate date = nextPlanningDate();
+        var submitted = service.submitPlannedBatches(1L, plannedBatch(date, LocalTime.of(9, 0), LocalTime.of(11, 0)));
+        var item = submitted.getFirst().items().getFirst();
+        assertFalse(item.fullDay());
+        assertEquals(LocalTime.of(9, 0), item.leaveStart());
+        assertEquals(LocalTime.of(11, 0), item.leaveEnd());
+        assertEquals(null, item.driverShiftId());
+
+        ArgumentCaptor<DriverLeaveRequestsEntity> saved = ArgumentCaptor.forClass(DriverLeaveRequestsEntity.class);
+        verify(requestsDAO).save(saved.capture());
+        String batchId = submitted.getFirst().batchId();
+        when(requestsDAO.findDriverIdForBatch(batchId)).thenReturn(Optional.of(1L));
+        when(requestsDAO.findBatchForUpdate(batchId)).thenReturn(List.of(saved.getValue()));
+
+        var approved = service.approveBatch(batchId, "主管核准", 7L, "admin001").items().getFirst();
+        assertEquals(LeaveRequestStatus.APPROVED, approved.status());
+        assertFalse(approved.fullDay());
+        assertEquals(null, approved.driverShiftId());
+        verify(scheduleService, never()).markLeave(any(), any(), any());
+    }
+
+    @Test
+    void 部分時段核准時再次檢查實際班次而且保留上班班別() {
+        DriverLeaveRequestsEntity partial = pending(false, LocalTime.of(8, 0), LocalTime.of(10, 0));
+        partial.setRequestMode(LeaveRequestMode.PREPLANNED);
+        partial.setBatchId("partial");
+        when(requestsDAO.findDriverIdForBatch("partial")).thenReturn(Optional.of(1L));
+        when(requestsDAO.findBatchForUpdate("partial")).thenReturn(List.of(partial));
+        shift.setWorkStart(LocalTime.of(9, 0));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> service.approveBatch("partial", "主管核准", 7L, "admin001"));
+        assertEquals(LeaveRequestStatus.PENDING, partial.getStatus());
+        verify(requestsDAO, never()).saveAndFlush(any());
+
+        shift.setWorkStart(LocalTime.of(8, 0));
+        var approved = service.approveBatch("partial", "主管核准", 7L, "admin001").items().getFirst();
+        assertEquals(10L, approved.driverShiftId());
+        assertEquals(ShiftType.WORK, shift.getShiftType());
+        verify(scheduleService, never()).markLeave(any(), any(), any());
+    }
+
+    @Test
+    void 時間缺一欄或超出預設上班時間時整批不寫入() {
+        LocalDate date = nextPlanningDate();
+        assertThrows(IllegalArgumentException.class,
+                () -> service.submitPlannedBatches(1L, plannedBatch(date, LocalTime.of(9, 0), null)));
+        var valid = plannedBatch(date, LocalTime.of(9, 0), LocalTime.of(11, 0));
+        var invalid = plannedBatch(date.plusDays(1), LocalTime.of(7, 30), LocalTime.of(10, 0));
+        valid.setGroups(List.of(valid.getGroups().getFirst(), invalid.getGroups().getFirst()));
+        assertThrows(IllegalArgumentException.class, () -> service.submitPlannedBatches(1L, valid));
+        verify(requestsDAO, never()).save(any());
+    }
+
+    @Test
+    void 既有核准部分假允許相鄰時段但拒絕重疊與同日待審() {
+        var prior = pending(false, LocalTime.of(8, 0), LocalTime.of(9, 0));
+        prior.setStatus(LeaveRequestStatus.APPROVED);
+        when(requestsDAO.findByDriverIdAndWorkDateOrderByRequestedAtAsc(1L, workDate)).thenReturn(List.of(prior));
+
+        assertThrows(IllegalArgumentException.class, () -> service.submitPlannedBatches(1L,
+                plannedBatch(workDate, LocalTime.of(8, 30), LocalTime.of(10, 0))));
+        assertEquals(1, service.submitPlannedBatches(1L,
+                plannedBatch(workDate, LocalTime.of(9, 0), LocalTime.of(10, 0))).size());
+
+        prior.setStatus(LeaveRequestStatus.PENDING);
+        assertThrows(IllegalArgumentException.class, () -> service.submitPlannedBatches(1L,
+                plannedBatch(workDate, LocalTime.of(9, 0), LocalTime.of(10, 0))));
+        verify(requestsDAO).save(any());
+    }
+
+    private LocalDate nextPlanningDate() {
+        return LocalDate.now(ZoneId.of("Asia/Taipei")).plusWeeks(5)
+                .with(TemporalAdjusters.nextOrSame(DayOfWeek.MONDAY));
+    }
+
+    private DriverPlannedLeaveBatchRequestDTO plannedBatch(LocalDate date, LocalTime start, LocalTime end) {
+        var group = new DriverPlannedLeaveBatchRequestDTO.Group();
+        group.setLeaveType(LeaveType.SICK);
+        group.setReason("定期回診");
+        group.setWorkDates(List.of(date));
+        group.setLeaveStart(start);
+        group.setLeaveEnd(end);
+        var dto = new DriverPlannedLeaveBatchRequestDTO();
+        dto.setGroups(List.of(group));
+        return dto;
     }
 
     @Test

@@ -42,7 +42,7 @@ public class DispatchDayService {
     static final int UNRESOLVED_LOOKBACK_DAYS = 30;
 
     /**
-     * 還沒結束的訂單。待確認也算：補送單沒人確認，那天就不能算結案
+     * 調度尚未結束的訂單。待異常中心處理的補送單由查詢排除。
      */
     static final Set<OrderStatus> UNFINISHED_STATUSES = EnumSet.of(
             OrderStatus.PENDING_CONFIRM, OrderStatus.CONFIRMED,

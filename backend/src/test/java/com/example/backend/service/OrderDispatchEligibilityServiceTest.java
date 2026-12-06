@@ -8,8 +8,10 @@ import com.example.backend.entity.WarehousesEntity;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -65,6 +67,20 @@ class OrderDispatchEligibilityServiceTest {
         assertTrue(assertThrows(IllegalArgumentException.class,
                 () -> service.assertEligible(invalid, warehouse(22.6200, 120.3000)))
                 .getMessage().contains("有效經緯度"));
+    }
+
+    @Test
+    void warehouseStoreOptionsUseTheConfiguredDeliveryRule() {
+        StoresEntity eligible = store(22.6300, 120.3100);
+        eligible.setStoreCode("KHH-101");
+        StoresEntity outOfRange = store(23.2000, 120.3000);
+        StoresEntity inactive = store(22.6300, 120.3100);
+        inactive.setStatus(StoreStatus.SUSPENDED);
+        when(storesDAO.findAll()).thenReturn(List.of(eligible, outOfRange, inactive));
+        when(warehousesDAO.findById(21L)).thenReturn(Optional.of(warehouse(22.6200, 120.3000)));
+
+        assertEquals(List.of(new OrderDispatchEligibilityService.StoreOption(11L, "KHH-101", "測試門市")),
+                service.findEligibleStores(21L));
     }
 
     private StoresEntity store(double lat, double lng) {

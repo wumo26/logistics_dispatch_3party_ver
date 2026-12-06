@@ -3,7 +3,6 @@ package com.example.backend.service;
 import com.example.backend.constants.ExceptionStatus;
 import com.example.backend.constants.ExceptionType;
 import com.example.backend.constants.OrderStatus;
-import com.example.backend.constants.OrderType;
 import com.example.backend.constants.RouteStatus;
 import com.example.backend.dao.DeliveryRecordsDAO;
 import com.example.backend.dao.ExceptionCasesDAO;
@@ -13,6 +12,7 @@ import com.example.backend.dto.respones.ExceptionCaseResponse;
 import com.example.backend.entity.DeliveryRecordsEntity;
 import com.example.backend.entity.ExceptionCasesEntity;
 import com.example.backend.entity.OrdersEntity;
+import com.example.backend.entity.RoutesEntity;
 import jakarta.persistence.EntityNotFoundException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -21,10 +21,10 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
+import java.util.EnumSet;
 import java.util.List;
 
-/** 隔日配送異常進入主管確認區及結案的流程。 */
+/** 配送異常、跨日未結及隔日自動重送。 */
 @Service
 public class DeliveryExceptionService {
 
@@ -47,7 +47,7 @@ public class DeliveryExceptionService {
         this.routesDAO = routesDAO;
     }
 
-    /** 每分鐘將已到隔日 06:00 的案件送入主管確認區。 */
+    /** 每分鐘處理跨日未結及到達重送時間的案件。 */
     @Scheduled(cron = "0 * * * * *", zone = "Asia/Taipei")
     @Transactional
     public void queueDueCases() {
@@ -85,7 +85,13 @@ public class DeliveryExceptionService {
                 .orElseThrow(() -> new EntityNotFoundException(
                         "找不到配送異常，ID：" + exceptionCaseId));
         if (exceptionCase.getType() == ExceptionType.NO_SIGNATURE) {
-            throw new IllegalArgumentException("無人簽收請使用確認補送或恢復原單流程");
+            throw new IllegalArgumentException("無人簽收由系統排入重送，當日也可恢復原單");
+        }
+        if (exceptionCase.getType() == ExceptionType.UNSETTLED_ORDER) {
+            throw new IllegalArgumentException("跨日未結請確認後續訂單");
+        }
+        if (exceptionCase.getFollowUpOrderId() != null) {
+            throw new IllegalArgumentException("此異常有後續訂單，請使用確認補送");
         }
         if (exceptionCase.getStatus() != ExceptionStatus.OPEN) {
             throw new IllegalArgumentException("此配送異常已經結案");
@@ -115,6 +121,17 @@ public class DeliveryExceptionService {
         if (exceptionCase.getQueuedAt() == null) {
             exceptionCase.setQueuedAt(now);
         }
+        if (exceptionCase.getType() == ExceptionType.NO_SIGNATURE) {
+            releaseNoSignatureOrder(exceptionCase, now);
+            if (exceptionCase.getStatus() != ExceptionStatus.CLOSED) {
+                throw new IllegalArgumentException("無人簽收補送單已取消或狀態不符，請查閱原單紀錄");
+            }
+            exceptionCasesDAO.save(exceptionCase);
+            return toResponse(exceptionCase);
+        }
+        if (exceptionCase.getFollowUpOrderId() == null && isGoodsIssue(exceptionCase.getType())) {
+            return finishReview(exceptionCase, reviewedBy, now, "主管已確認門市驗收差異，無需補送");
+        }
         OrdersEntity followUpOrder;
         if (exceptionCase.getFollowUpOrderId() == null) {
             followUpOrder = createLegacyFollowUpOrder(exceptionCase, now.toLocalDate());
@@ -132,12 +149,22 @@ public class DeliveryExceptionService {
                     "後續訂單狀態不可確認：" + followUpOrder.getStatus());
         }
 
-        exceptionCase.setStatus(ExceptionStatus.CLOSED);
-        exceptionCase.setHandledBy(reviewedBy);
-        exceptionCase.setHandledAt(now);
-        exceptionCase.setResolution("主管已確認，後續訂單已送入待排車");
-        exceptionCasesDAO.save(exceptionCase);
-        return toResponse(exceptionCase);
+        return finishReview(exceptionCase, reviewedBy, now, "主管已確認，後續訂單已送入待排車");
+    }
+
+    private boolean isGoodsIssue(ExceptionType type) {
+        return type == ExceptionType.SHORTAGE || type == ExceptionType.DAMAGE
+                || type == ExceptionType.SHORTAGE_AND_DAMAGE;
+    }
+
+    private ExceptionCaseResponse finishReview(
+            ExceptionCasesEntity item, String reviewedBy, LocalDateTime now, String resolution) {
+        item.setStatus(ExceptionStatus.CLOSED);
+        item.setHandledBy(reviewedBy);
+        item.setHandledAt(now);
+        item.setResolution(resolution);
+        exceptionCasesDAO.save(item);
+        return toResponse(item);
     }
 
     /** 舊版異常沒有後續訂單；主管第一次確認時依新規則補建。 */
@@ -151,51 +178,87 @@ public class DeliveryExceptionService {
         OrdersEntity sourceOrder = ordersDAO.findForUpdate(exceptionCase.getOrderId())
                 .orElseThrow(() -> new EntityNotFoundException(
                         "找不到來源訂單，ID：" + exceptionCase.getOrderId()));
-        int retryCount = sourceOrder.getRetryCount() == null
-                ? 1
-                : sourceOrder.getRetryCount() + 1;
-
-        OrdersEntity followUpOrder = new OrdersEntity();
-        followUpOrder.setOrderNumber(noSignatureOrderNumber(
-                sourceOrder.getId(), deliveryDate, retryCount));
-        followUpOrder.setStoreId(sourceOrder.getStoreId());
-        followUpOrder.setWarehouseId(sourceOrder.getWarehouseId());
-        followUpOrder.setSourceVendor(sourceOrder.getSourceVendor());
-        followUpOrder.setItemDescription(sourceOrder.getItemDescription());
-        followUpOrder.setBoxCount(sourceOrder.getBoxCount());
-        followUpOrder.setNotes(sourceOrder.getNotes());
-        followUpOrder.setDeliveryDate(deliveryDate);
-        followUpOrder.setStatus(OrderStatus.PENDING_CONFIRM);
-        followUpOrder.setOrderType(OrderType.REDELIVERY);
-        followUpOrder.setParentOrderId(sourceOrder.getId());
-        followUpOrder.setRetryCount(retryCount);
+        boolean noSignature = exceptionCase.getType() == ExceptionType.NO_SIGNATURE;
+        String prefix = exceptionCase.getType() == ExceptionType.UNSETTLED_ORDER ? "UD" : "NS";
+        OrdersEntity followUpOrder = RedeliveryOrder.from(sourceOrder, prefix, deliveryDate);
+        if (noSignature) {
+            followUpOrder.setDisplayOrderNumber(sourceOrder.getDisplayOrderNumber());
+        }
         followUpOrder = ordersDAO.save(followUpOrder);
 
         exceptionCase.setFollowUpOrderId(followUpOrder.getId());
-        if (sourceOrder.getStatus() == OrderStatus.CONFIRMED
-                || sourceOrder.getStatus() == OrderStatus.IN_DELIVERY) {
+        if (noSignature && sourceOrder.getStatus().isActive()) {
             sourceOrder.setStatus(OrderStatus.NO_SIGNATURE);
             ordersDAO.save(sourceOrder);
         }
         return followUpOrder;
     }
 
-    private String noSignatureOrderNumber(
-            Long sourceOrderId,
-            LocalDate deliveryDate,
-            int retryCount
-    ) {
-        String compactDate = deliveryDate.format(DateTimeFormatter.BASIC_ISO_DATE).substring(2);
-        String sourceId = Long.toString(sourceOrderId, 36).toUpperCase();
-        String retry = Integer.toString(retryCount, 36).toUpperCase();
-        return "NS-" + compactDate + "-" + sourceId + "-" + retry;
-    }
-
-    private void queueDueCases(LocalDateTime now) {
+    void queueDueCases(LocalDateTime now) {
+        expireUnfinishedOrders(now);
         List<ExceptionCasesEntity> dueCases = exceptionCasesDAO.findDueForUpdate(
                 ExceptionStatus.OPEN, now);
-        dueCases.forEach(item -> item.setQueuedAt(now));
-        exceptionCasesDAO.saveAll(dueCases);
+        for (ExceptionCasesEntity item : dueCases) {
+            if (item.getQueuedAt() == null) {
+                item.setQueuedAt(now);
+            }
+            if (item.getType() == ExceptionType.NO_SIGNATURE) {
+                releaseNoSignatureOrder(item, now);
+            }
+            exceptionCasesDAO.save(item);
+        }
+    }
+
+    private void expireUnfinishedOrders(LocalDateTime now) {
+        var statuses = EnumSet.of(OrderStatus.PENDING_CONFIRM, OrderStatus.CONFIRMED,
+                OrderStatus.LOADED, OrderStatus.IN_DELIVERY);
+        for (OrdersEntity source : ordersDAO.findExpiredForUpdate(now.toLocalDate(), statuses)) {
+            DeliveryRecordsEntity delivery = deliveryRecordsDAO.findFirstByOrderIdOrderByIdDesc(source.getId())
+                    .orElse(null);
+            if (delivery != null && delivery.getDeliveredAt() != null) {
+                continue;
+            }
+            Long driverId = source.getAssignedDriverId();
+            if (driverId == null && source.getRouteId() != null) {
+                driverId = routesDAO.findById(source.getRouteId()).map(RoutesEntity::getDriverId).orElse(null);
+            }
+            OrdersEntity followUp = ordersDAO.save(RedeliveryOrder.from(source, "UD", now.toLocalDate()));
+
+            ExceptionCasesEntity item = new ExceptionCasesEntity();
+            item.setType(ExceptionType.UNSETTLED_ORDER);
+            item.setOrderId(source.getId());
+            item.setAssignedDriverId(driverId);
+            item.setDeliveryRecordId(delivery == null ? null : delivery.getId());
+            item.setFollowUpOrderId(followUp.getId());
+            item.setReviewAvailableAt(now);
+            item.setQueuedAt(now);
+            item.setCreatedAt(now);
+            item.setDescription("預定配送日 " + source.getDeliveryDate() + " 已過，原單未完成配送，已建立新單待主管確認。");
+            exceptionCasesDAO.save(item);
+
+            source.setAssignedDriverId(driverId);
+            source.setStatus(OrderStatus.FAILED);
+            ordersDAO.save(source);
+        }
+    }
+
+    private void releaseNoSignatureOrder(ExceptionCasesEntity item, LocalDateTime now) {
+        OrdersEntity followUp = item.getFollowUpOrderId() == null
+                ? createLegacyFollowUpOrder(item, now.toLocalDate())
+                : ordersDAO.findForUpdate(item.getFollowUpOrderId()).orElse(null);
+        if (followUp == null || (followUp.getStatus() != OrderStatus.PENDING_CONFIRM
+                && followUp.getStatus() != OrderStatus.CONFIRMED)) {
+            return;
+        }
+        if (followUp.getStatus() == OrderStatus.PENDING_CONFIRM) {
+            followUp.setDeliveryDate(now.toLocalDate());
+            followUp.setStatus(OrderStatus.CONFIRMED);
+            ordersDAO.save(followUp);
+        }
+        item.setStatus(ExceptionStatus.CLOSED);
+        item.setHandledBy("系統");
+        item.setHandledAt(now);
+        item.setResolution("系統已沿用原單號，將無人簽收補送單送入當日待排車。");
     }
 
     private LocalDate nextDispatchDate(OrdersEntity order, LocalDate today) {
@@ -227,16 +290,18 @@ public class DeliveryExceptionService {
                 exceptionCase.getStatus(),
                 exceptionCase.getDescription(),
                 sourceOrder == null ? null : sourceOrder.getId(),
-                sourceOrder == null ? null : sourceOrder.getOrderNumber(),
+                sourceOrder == null ? null : sourceOrder.getDisplayOrderNumber(),
                 sourceOrder == null ? null : sourceOrder.getOrderType(),
+                exceptionCase.getAssignedDriverId(),
                 deliveryRecord == null ? null : deliveryRecord.getId(),
-                deliveryRecord == null ? null : deliveryRecord.getExpectedBoxCount(),
+                deliveryRecord == null ? (sourceOrder == null ? null : sourceOrder.getBoxCount())
+                        : deliveryRecord.getExpectedBoxCount(),
                 deliveryRecord == null ? null : deliveryRecord.getDeliveredBoxCount(),
                 deliveryRecord == null ? null : deliveryRecord.getShortageBoxCount(),
                 deliveryRecord == null ? null : deliveryRecord.getDamagedBoxCount(),
                 deliveryRecord == null ? null : deliveryRecord.getReplacementRequiredBoxCount(),
                 followUpOrder == null ? null : followUpOrder.getId(),
-                followUpOrder == null ? null : followUpOrder.getOrderNumber(),
+                followUpOrder == null ? null : followUpOrder.getDisplayOrderNumber(),
                 followUpOrder == null ? null : followUpOrder.getOrderType(),
                 followUpOrder == null ? null : followUpOrder.getStatus(),
                 followUpOrder == null ? null : followUpOrder.getDeliveryDate(),

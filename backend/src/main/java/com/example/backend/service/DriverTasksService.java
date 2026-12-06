@@ -3,6 +3,7 @@ package com.example.backend.service;
 import com.example.backend.constants.RouteStatus;
 import com.example.backend.constants.OrderStatus;
 import com.example.backend.dao.DriversDAO;
+import com.example.backend.dao.MileageLogsDAO;
 import com.example.backend.dao.OrdersDAO;
 import com.example.backend.dao.RoutesDAO;
 import com.example.backend.dao.StoresDAO;
@@ -10,6 +11,7 @@ import com.example.backend.dao.VehiclesDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.dto.respones.DriverTasksResponse;
 import com.example.backend.entity.DriversEntity;
+import com.example.backend.entity.MileageLogsEntity;
 import com.example.backend.entity.OrderItemsEntity;
 import com.example.backend.entity.OrdersEntity;
 import com.example.backend.entity.RoutesEntity;
@@ -28,13 +30,17 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 @Service
 @Transactional(readOnly = true)
 public class DriverTasksService {
 
     private static final ZoneId TAIPEI = ZoneId.of("Asia/Taipei");
+    private static final Set<OrderStatus> DELIVERY_OUTCOMES =
+            Set.of(OrderStatus.COMPLETED, OrderStatus.NO_SIGNATURE, OrderStatus.FAILED);
 
     private final DriversDAO driversDAO;
     private final RoutesDAO routesDAO;
@@ -42,6 +48,8 @@ public class DriverTasksService {
     private final WarehousesDAO warehousesDAO;
     private final VehiclesDAO vehiclesDAO;
     private final StoresDAO storesDAO;
+    private final PreTripInspectionService preTripInspectionService;
+    private final MileageLogsDAO mileageLogsDAO;
 
     public DriverTasksService(
             DriversDAO driversDAO,
@@ -49,7 +57,9 @@ public class DriverTasksService {
             OrdersDAO ordersDAO,
             WarehousesDAO warehousesDAO,
             VehiclesDAO vehiclesDAO,
-            StoresDAO storesDAO
+            StoresDAO storesDAO,
+            PreTripInspectionService preTripInspectionService,
+            MileageLogsDAO mileageLogsDAO
     ) {
         this.driversDAO = driversDAO;
         this.routesDAO = routesDAO;
@@ -57,6 +67,8 @@ public class DriverTasksService {
         this.warehousesDAO = warehousesDAO;
         this.vehiclesDAO = vehiclesDAO;
         this.storesDAO = storesDAO;
+        this.preTripInspectionService = preTripInspectionService;
+        this.mileageLogsDAO = mileageLogsDAO;
     }
 
     public DriverTasksResponse findToday(Long driverId) {
@@ -65,10 +77,72 @@ public class DriverTasksService {
 
     public DriverTasksResponse findByDate(Long driverId, LocalDate date) {
         DriversEntity driver = requireActiveDriver(driverId);
-        List<RoutesEntity> routes = date.isAfter(LocalDate.now(TAIPEI))
+        LocalDate today = LocalDate.now(TAIPEI);
+        List<RoutesEntity> routes = date.isAfter(today)
                 ? routesDAO.findByDateAndDriverIdAndStatusOrderByIdAsc(date, driverId, RouteStatus.PUBLISHED)
                 : routesDAO.findByDateAndDriverIdOrderByIdAsc(date, driverId);
-        return buildResponse(date, driver, routes);
+        DriverTasksResponse response = buildResponse(date, driver, routes);
+        if (date.equals(today) && response.getRoutes().isEmpty()) {
+            response.setReturnToWarehouse(findReturnToWarehouse(driverId, today, routes).orElse(null));
+        }
+        return response;
+    }
+
+    /** 主管追蹤無待送站點的路線時，沿用司機端的回倉資格與目的地。 */
+    Optional<DriverTasksResponse.Warehouse> findReturnWarehouseForRoute(RoutesEntity route, LocalDate today) {
+        Long driverId = route.getDriverId();
+        if (driverId == null || !today.equals(route.getDate())) {
+            return Optional.empty();
+        }
+        return findReturnToWarehouse(driverId, today, List.of(route))
+                .filter(destination -> route.getId().equals(destination.routeId()))
+                .map(DriverTasksResponse.ReturnToWarehouse::warehouse);
+    }
+
+    /** 舊配送未登記出車時仍須處理完任務，並在有配送紀錄時回原倉打卡。 */
+    Optional<Long> findClockOutRouteWithoutMileage(Long driverId, LocalDate workDate) {
+        List<RoutesEntity> assignedRoutes = routesDAO.findByDateAndDriverIdOrderByIdAsc(workDate, driverId);
+        for (RoutesEntity route : assignedRoutes) {
+            boolean hasPendingDelivery = ordersDAO.findByRouteIdOrderBySequence(route.getId()).stream()
+                    .map(OrdersEntity::getStatus)
+                    .anyMatch(status -> route.getStatus() == RouteStatus.PUBLISHED
+                            ? status.isActive() : status.isInDriverCustody());
+            if (hasPendingDelivery) {
+                throw new IllegalArgumentException("還有配送任務未結束，請完成配送或聯絡主管調整指派後再打下班卡");
+            }
+        }
+        return findDeliveryOutcomeRoute(driverId, workDate, assignedRoutes.stream()).map(RoutesEntity::getId);
+    }
+
+    private Optional<DriverTasksResponse.ReturnToWarehouse> findReturnToWarehouse(
+            Long driverId, LocalDate today, List<RoutesEntity> assignedRoutes) {
+        Optional<MileageLogsEntity> mileage = mileageLogsDAO.findByDriverIdAndDate(driverId, today);
+        Optional<RoutesEntity> returnRoute;
+        if (mileage.isPresent()) {
+            returnRoute = mileage.filter(log -> log.getStartTime() != null
+                            && log.getEndTime() == null && log.getEndOdometer() == null)
+                    .map(MileageLogsEntity::getRouteId)
+                    .flatMap(routesDAO::findById);
+        } else {
+            // 既有流程允許直接配送，未填出車里程時以當天實際配送紀錄確認回倉資格。
+            returnRoute = findDeliveryOutcomeRoute(driverId, today, assignedRoutes.stream()
+                    .filter(route -> route.getStatus() == RouteStatus.PUBLISHED));
+        }
+        return returnRoute.filter(route -> today.equals(route.getDate()))
+                .flatMap(route -> warehousesDAO.findById(route.getWarehouseId())
+                        .filter(warehouse -> validCoordinate(warehouse.getLat(), 90)
+                                && validCoordinate(warehouse.getLng(), 180))
+                        .map(warehouse -> new DriverTasksResponse.ReturnToWarehouse(route.getId(), toWarehouse(warehouse))));
+    }
+
+    private Optional<RoutesEntity> findDeliveryOutcomeRoute(
+            Long driverId, LocalDate workDate, Stream<RoutesEntity> routes) {
+        return routes.filter(route -> ordersDAO.hasDeliveryOutcome(route.getId(), driverId, DELIVERY_OUTCOMES,
+                workDate.atStartOfDay(), workDate.plusDays(1).atStartOfDay())).findFirst();
+    }
+
+    private boolean validCoordinate(Double coordinate, int limit) {
+        return coordinate != null && Math.abs(coordinate) <= limit;
     }
 
     /**
@@ -118,7 +192,8 @@ public class DriverTasksService {
             vehicleIds.add(route.getVehicleId());
         }
 
-        boolean historical = date.isBefore(LocalDate.now(TAIPEI));
+        LocalDate today = LocalDate.now(TAIPEI);
+        boolean historical = date.isBefore(today);
         List<OrdersEntity> orders = new ArrayList<>(ordersDAO.findByRouteIdIn(new ArrayList<>(routeIds)).stream()
                 .filter(order -> order.getStatus().isActive()
                         || historical && (order.getStatus() == OrderStatus.COMPLETED
@@ -183,6 +258,7 @@ public class DriverTasksService {
             routeTasks.add(new DriverTasksResponse.RouteTask(
                     route.getId(),
                     route.getStatus(),
+                    date.equals(today) && preTripInspectionService.hasPassed(route),
                     toWarehouse(warehouse),
                     toVehicle(vehicle),
                     route.getTotalDistance(),
@@ -231,13 +307,13 @@ public class DriverTasksService {
         return new DriverTasksResponse.Stop(
                 order.getSequence(),
                 order.getId(),
-                order.getOrderNumber(),
+                order.getDisplayOrderNumber(),
                 order.getStatus(),
                 order.getBoxCount(),
                 order.getItemDescription(),
                 order.getNotes(),
                 order.getLoadedAt(),
-                order.getStatus() == com.example.backend.constants.OrderStatus.CONFIRMED,
+                false,
                 checklistCompleted,
                 items,
                 store.getId(),

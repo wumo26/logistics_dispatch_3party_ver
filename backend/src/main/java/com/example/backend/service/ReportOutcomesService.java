@@ -1,5 +1,6 @@
 package com.example.backend.service;
 
+import com.example.backend.constants.ExceptionStatus;
 import com.example.backend.constants.ExceptionType;
 import com.example.backend.constants.OrderStatus;
 import com.example.backend.constants.OrderType;
@@ -83,9 +84,14 @@ public class ReportOutcomesService {
         }
         // A follow-up's source may fall outside the selected period; preserve that recorded cause.
         var evidenceIds = new LinkedHashSet<>(ids);
-        orders.stream().map(OrdersEntity::getParentOrderId).filter(Objects::nonNull).forEach(evidenceIds::add);
+        allOrders.stream().map(OrdersEntity::getParentOrderId).filter(Objects::nonNull).forEach(evidenceIds::add);
         var allCases = reads.exceptionsForOrders(new ArrayList<>(evidenceIds)).stream()
                 .filter(e -> past(e.getCreatedAt(), now)).toList();
+        Set<Long> overdueOrders = allCases.stream().filter(e -> e.getType() == ExceptionType.UNSETTLED_ORDER)
+                .map(ExceptionCasesEntity::getOrderId).collect(Collectors.toSet());
+        Set<Long> pendingFollowUps = allCases.stream()
+                .filter(e -> e.getStatus() == ExceptionStatus.OPEN)
+                .map(ExceptionCasesEntity::getFollowUpOrderId).filter(Objects::nonNull).collect(Collectors.toSet());
         var recoveryReasons = new HashMap<Long, String>();
         allCases.forEach(e -> {
             if (e.getFollowUpOrderId() != null) recoveryReasons.put(e.getFollowUpOrderId(), recoveryReason(e.getType())
@@ -94,16 +100,21 @@ public class ReportOutcomesService {
         var loadingCases = allCases.stream()
                 .filter(e -> e.getType() == ExceptionType.LOADING_MISMATCH && past(e.getCreatedAt(), now))
                 .toList();
+        Set<Long> shortages = allCases.stream()
+                .filter(e -> e.getType() == ExceptionType.SHORTAGE || e.getType() == ExceptionType.SHORTAGE_AND_DAMAGE)
+                .map(ExceptionCasesEntity::getDeliveryRecordId).filter(Objects::nonNull).collect(Collectors.toSet());
         Set<Long> mismatches = loadingCases.stream().map(ExceptionCasesEntity::getOrderId).collect(Collectors.toSet());
         Map<Long, String> loadingIssues = new HashMap<>();
         loadingCases.forEach(e -> loadingIssues.put(e.getOrderId(), e.getDescription() == null ? "點交不符" : e.getDescription()));
         List<Observation> observations = orders.stream()
-                .map(o -> observe(o, byStore.get(o.getStoreId()), deliveries.get(o.getId()), mismatches, now)).toList();
+                .map(o -> observe(o, byStore.get(o.getStoreId()), deliveries.get(o.getId()), mismatches, shortages, now))
+                .toList();
         // Pending-confirmation orders are excluded from delivery KPIs, but an overdue one
         // still belongs in the incident drill-down. Do not silently lose it from the chart.
         List<Observation> overduePendingDetails = includeDetails ? allOrders.stream()
                 .filter(o -> o.getStatus() == OrderStatus.PENDING_CONFIRM)
-                .map(o -> observe(o, byStore.get(o.getStoreId()), null, mismatches, now))
+                .filter(o -> !pendingFollowUps.contains(o.getId()))
+                .map(o -> observe(o, byStore.get(o.getStoreId()), null, mismatches, shortages, now))
                 .filter(Observation::due).toList() : List.of();
         List<WarehouseOutcome> byWarehouse = new ArrayList<>();
         var directory = warehouses.findAll().stream().sorted(Comparator.comparing(WarehousesEntity::getId)).toList();
@@ -140,17 +151,18 @@ public class ReportOutcomesService {
                 loading(observations), problems(observations), byWarehouse, daily, recovery(observations, deliveries),
                 includeDetails ? java.util.stream.Stream.concat(observations.stream(), overduePendingDetails.stream()).map(o -> detail(o, deliveries.get(o.order().getId()),
                         byStore.get(o.order().getStoreId()), names, loadingIssues, recoveryReasons, driverByRoute,
-                        itemsByOrder.getOrDefault(o.order().getId(), List.of()))).toList() : List.of());
+                        itemsByOrder.getOrDefault(o.order().getId(), List.of()),
+                        overdueOrders.contains(o.order().getId()))).toList() : List.of());
     }
 
     private static OrderOutcome detail(Observation o, DeliveryRecordsEntity record, StoresEntity store,
             Map<Long, String> names, Map<Long, String> loadingIssues, Map<Long, String> recoveryReasons, Map<Long, Long> driverByRoute,
-            List<OrderItemsEntity> orderItems) {
+            List<OrderItemsEntity> orderItems, boolean overdueException) {
         var order = o.order(); var w = window(order.getDeliveryDate(), store);
         var items = orderItems.stream().map(i -> new ItemCheck(i.getProductCode(), i.getItemName(),
                 i.getExpectedQuantity(), i.getLoadedQuantity(), i.getUnit(), i.getLoadingNotes(),
                 i.isLoadingMismatchReported())).toList();
-        return new OrderOutcome(order.getId(), order.getOrderNumber(), order.getDeliveryDate(), order.getWarehouseId(),
+        return new OrderOutcome(order.getId(), order.getDisplayOrderNumber(), order.getDeliveryDate(), order.getWarehouseId(),
                 names.getOrDefault(order.getWarehouseId(), "未歸屬倉庫"), order.getStoreId(), store == null ? "未設定門市" : store.getName(),
                 order.getAssignedDriverId() != null ? order.getAssignedDriverId() : driverByRoute.get(order.getRouteId()),
                 order.getStatus().name(), o.due(), o.delivered(), o.full(), o.withinWindow(),
@@ -162,7 +174,8 @@ public class ReportOutcomesService {
                 record == null ? null : record.getDeliveredBoxCount(), record == null ? null : record.getShortageBoxCount(),
                 record == null ? null : record.getDamagedBoxCount(), record == null ? null : record.getReplacementRequiredBoxCount(),
                 loadingIssues.get(order.getId()), order.getLoadingNotes(), items, order.getOrderType() == null ? null : order.getOrderType().name(),
-                order.getParentOrderId(), record != null, isRecovery(order), recoveryReasons.get(order.getId()));
+                order.getParentOrderId(), record != null, isRecovery(order), recoveryReasons.get(order.getId()),
+                overdueException);
     }
 
     private static boolean isRecovery(OrdersEntity order) {
@@ -198,7 +211,7 @@ public class ReportOutcomesService {
             boolean loaded, boolean mismatch, boolean missingLoading) {}
 
     private static Observation observe(OrdersEntity order, StoresEntity store, DeliveryRecordsEntity record,
-            Set<Long> mismatches, LocalDateTime now) {
+            Set<Long> mismatches, Set<Long> shortages, LocalDateTime now) {
         Window window = window(order.getDeliveryDate(), store);
         // No explicit promised deadline exists: use current receiving hours, or end of day if unknown.
         LocalDateTime cutoff = window == null ? order.getDeliveryDate().plusDays(1).atStartOfDay() : window.end();
@@ -207,8 +220,10 @@ public class ReportOutcomesService {
                 && past(record.getDeliveredAt(), now)
                 && (record.getArrivedAt() == null || !record.getDeliveredAt().isBefore(record.getArrivedAt()));
         boolean knownQuality = delivered && validCounts(record);
+        boolean shortage = knownQuality
+                && (positive(record.getShortageBoxCount()) || (record.getId() != null && shortages.contains(record.getId())));
         boolean full = knownQuality && record.getDeliveredBoxCount().equals(record.getExpectedBoxCount())
-                && record.getShortageBoxCount() == 0 && record.getDamagedBoxCount() == 0
+                && !shortage && record.getDamagedBoxCount() == 0
                 && record.getReplacementRequiredBoxCount() == 0;
         LocalDateTime arrival = record == null ? null : record.getArrivedAt();
         boolean validArrival = past(arrival, now);
@@ -216,13 +231,15 @@ public class ReportOutcomesService {
                 && past(record.getHandledAt(), now);
         boolean loaded = past(order.getLoadedAt(), now);
         boolean mismatch = mismatches.contains(order.getId());
+        boolean missingLoading = (delivered || noSignature) && !loaded && !mismatch
+                && record != null && !record.isWarehouseCheckSkipped();
         return new Observation(order, due, window != null, delivered, full,
                 window != null && validArrival && !arrival.isBefore(window.start()) && !arrival.isAfter(window.end()),
                 window != null && validArrival && arrival.isAfter(window.end()),
                 window != null && validArrival && arrival.isBefore(window.start()),
                 window != null && !validArrival, delivered && !knownQuality, knownQuality || noSignature,
-                knownQuality && positive(record.getShortageBoxCount()), knownQuality && positive(record.getDamagedBoxCount()),
-                noSignature, loaded, mismatch, (delivered || noSignature) && !loaded && !mismatch);
+                shortage, knownQuality && positive(record.getDamagedBoxCount()),
+                noSignature, loaded, mismatch, missingLoading);
     }
 
     private static Window window(LocalDate date, StoresEntity store) {
@@ -278,20 +295,20 @@ public class ReportOutcomesService {
                 count(rows, Observation::noSignature), rate(affected, assessed));
     }
 
+    private record InspectionAssignment(LocalDate date, Long driverId, Long vehicleId) {}
+
     private static Safety safety(List<RoutesEntity> routes, List<PreTripInspection> records, LocalDateTime now) {
-        Map<Long, PreTripInspection> latest = new HashMap<>();
-        Map<Long, RoutesEntity> byId = routes.stream().collect(Collectors.toMap(RoutesEntity::getId, Function.identity()));
+        Map<InspectionAssignment, PreTripInspection> latest = new HashMap<>();
         for (var record : records) {
-            var route = byId.get(record.getRouteId());
-            if (route == null || !past(record.getSubmittedAt(), now) || record.getInvalidatedAt() != null
-                    || !Objects.equals(record.getWorkDate(), route.getDate())
-                    || !Objects.equals(record.getDriverId(), route.getDriverId())
-                    || !Objects.equals(record.getVehicleId(), route.getVehicleId())
-                    || !Objects.equals(record.getRouteVersion(), route.getVersion())) continue;
-            latest.merge(record.getRouteId(), record, (a, b) -> a.getId() >= b.getId() ? a : b);
+            if (!past(record.getSubmittedAt(), now) || record.getInvalidatedAt() != null) continue;
+            var assignment = new InspectionAssignment(record.getWorkDate(), record.getDriverId(), record.getVehicleId());
+            latest.merge(assignment, record, (a, b) -> a.getId() >= b.getId() ? a : b);
         }
-        int passed = (int) latest.values().stream().filter(r -> Boolean.TRUE.equals(r.getPassed())).count();
-        return new Safety(routes.size(), latest.size(), passed, latest.size() - passed,
-                routes.size() - latest.size(), rate(passed, latest.size()));
+        var inspected = routes.stream()
+                .map(route -> latest.get(new InspectionAssignment(route.getDate(), route.getDriverId(), route.getVehicleId())))
+                .filter(Objects::nonNull).toList();
+        int passed = (int) inspected.stream().filter(r -> Boolean.TRUE.equals(r.getPassed())).count();
+        return new Safety(routes.size(), inspected.size(), passed, inspected.size() - passed,
+                routes.size() - inspected.size(), rate(passed, inspected.size()));
     }
 }

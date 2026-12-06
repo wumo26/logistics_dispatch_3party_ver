@@ -1,6 +1,7 @@
 package com.example.backend.dto.request;
 
 import com.example.backend.constants.OrderStatus;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -45,6 +46,9 @@ public class OrdersDTO {
 
     @NotNull(message = ORDER_DELIVERY_DATE_REQUIRED)
     private LocalDate deliveryDate;
+
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    private LocalDate completionDate;
 
     @NotNull(message = ORDER_STATUS_REQUIRED)
     private OrderStatus status;
@@ -93,6 +97,9 @@ public class OrdersDTO {
 
     public LocalDate getDeliveryDate() { return deliveryDate; }
     public void setDeliveryDate(LocalDate deliveryDate) { this.deliveryDate = deliveryDate; }
+
+    public LocalDate getCompletionDate() { return completionDate; }
+    public void setCompletionDate(LocalDate completionDate) { this.completionDate = completionDate; }
 
     public OrderStatus getStatus() { return status; }
     public void setStatus(OrderStatus status) { this.status = status; }

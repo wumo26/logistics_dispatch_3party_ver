@@ -1,19 +1,23 @@
 package com.example.backend.service;
 
 import com.example.backend.constants.AttendancePunctualityStatus;
+import com.example.backend.constants.LeaveRequestStatus;
 import com.example.backend.dao.AttendanceRecordsDAO;
+import com.example.backend.dao.DriverLeaveRequestsDAO;
 import com.example.backend.dao.DriverShiftsDAO;
 import com.example.backend.dao.DriversDAO;
 import com.example.backend.dao.EmergencyLeaveRequestsDAO;
 import com.example.backend.dao.MileageLogsDAO;
 import com.example.backend.dao.ScheduleMonthsDAO;
 import com.example.backend.entity.AttendanceRecordsEntity;
+import com.example.backend.entity.DriverLeaveRequestsEntity;
 import com.example.backend.entity.DriverShiftsEntity;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -24,6 +28,7 @@ import static org.mockito.Mockito.when;
 class AttendancePunctualityTest {
     private final LocalDate workDate = LocalDate.of(2026, 9, 25);
     private AttendanceRecordsDAO attendanceDAO;
+    private DriverLeaveRequestsDAO leaveRequestsDAO;
     private AttendanceService service;
     private AttendanceRecordsEntity attendance;
     private DriverShiftsEntity shift;
@@ -31,6 +36,7 @@ class AttendancePunctualityTest {
     @BeforeEach
     void setUp() {
         attendanceDAO = mock(AttendanceRecordsDAO.class);
+        leaveRequestsDAO = mock(DriverLeaveRequestsDAO.class);
         service = new AttendanceService(
                 attendanceDAO,
                 mock(DriverShiftsDAO.class),
@@ -38,7 +44,9 @@ class AttendancePunctualityTest {
                 mock(DriversDAO.class),
                 mock(MileageLogsDAO.class),
                 mock(EmergencyLeaveRequestsDAO.class),
-                mock(WarehouseProximityService.class));
+                mock(WarehouseProximityService.class),
+                mock(DriverTasksService.class),
+                leaveRequestsDAO);
 
         attendance = new AttendanceRecordsEntity();
         attendance.setDriverId(1L);
@@ -76,5 +84,23 @@ class AttendancePunctualityTest {
         assertTrue(attendance.getLeaveRequired());
         assertEquals(31, attendance.getLeaveRequiredMinutes());
         assertFalse(attendance.getLateExcused());
+    }
+
+    @Test
+    void 核准部分時段涵蓋上班時間依核准結束時間判定出勤() {
+        var leave = new DriverLeaveRequestsEntity();
+        leave.setId(31L);
+        leave.setStatus(LeaveRequestStatus.APPROVED);
+        leave.setFullDay(false);
+        leave.setLeaveStart(LocalTime.of(8, 0));
+        leave.setLeaveEnd(LocalTime.of(10, 0));
+        when(leaveRequestsDAO.findByDriverIdAndWorkDateOrderByRequestedAtAsc(1L, workDate))
+                .thenReturn(List.of(leave));
+
+        service.applyPunctuality(attendance, shift, workDate.atTime(10, 0));
+
+        assertEquals(AttendancePunctualityStatus.LEAVE_COVERED, attendance.getPunctualityStatus());
+        assertEquals(31L, attendance.getCoveredLeaveRequestId());
+        assertEquals(0, attendance.getLateMinutes());
     }
 }

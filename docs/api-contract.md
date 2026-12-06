@@ -217,6 +217,14 @@ Response 結構與「執行排車」的 `routes` 相同，並附上 `unassigned`
 }
 ```
 
+### 取得主管地圖的行車路線
+
+```
+GET /api/dispatch/routes/{routeId}/metrics
+```
+
+有即時 GPS 和下一間待配送門市時，`nextStopPath` 提供通往該門市的道路座標。有回倉資格時，則由 `returnToWarehousePath`、`returnWarehouseId` 和 `returnWarehouseName` 提供回倉路線與出發倉庫。路線座標依行進順序傳回，每點為 `[lat, lng]`。
+
 ### 拖曳改派（整包送、整包回）
 
 ```
@@ -281,26 +289,35 @@ Response:
 
 ```
 GET  /api/driver/tasks/today
+POST /api/driver/return-route
 POST /api/driver/loading
 POST /api/driver/gps
 POST /api/driver/arrive
 POST /api/driver/deliver
 POST /api/driver/no-signature
 POST /api/driver/exception
+GET  /api/driver/mileage/today
 POST /api/driver/mileage/start
 POST /api/driver/mileage/end
+POST /api/driver/mileage/recalculate
 ```
 
 | 端點 | Request body |
 |---|---|
-| `/api/driver/loading` | `{ orderId, loadedBoxCount, notes }`：倉庫點交，一次一張單。箱數相符轉 `LOADED`；不符則原單 `FAILED`，並建立異常單與明日補送單 |
+| `/api/driver/loading` | `{ orderId, loadedBoxCount, notes, items }`：舊版倉庫點交端點 |
 | `/api/driver/gps` | `{ lat, lng }` |
-| `/api/driver/arrive` | `{ orderId }`：訂單須為 `LOADED`（已點交） |
-| `/api/driver/deliver` | `{ orderId, boxCount, notes, photo }` |
+| `/api/driver/arrive` | `{ orderId }`。已發布且通過行前安全檢查的 `CONFIRMED` 訂單可登記抵達。舊版 `LOADED` 訂單也可使用 |
+| `/api/driver/deliver` | `{ orderId, boxCount, shortageBoxCount, contentsShortage, damagedBoxCount, replacementRequiredBoxCount, notes, photoUrl }`。依門市驗收結果登記，`boxCount` 包含毀損箱。箱內商品短少時，`contentsShortage` 填 `true`，並在 `notes` 記下品項與數量。短少或毀損會立即建立主管異常 |
 | `/api/driver/no-signature` | `{ orderId, photo }` |
 | `/api/driver/exception` | `{ category, description }` |
-| `/api/driver/mileage/start` | `{ odometer }` |
-| `/api/driver/mileage/end` | `{ odometer }` |
+| `/api/driver/mileage/start` | `{}`，使用車輛已結算的 GPS 累計公里數 |
+| `/api/driver/mileage/end` | `{}`，依本趟 GPS 軌跡結算 |
+| `/api/driver/mileage/recalculate` | `{}`，重新結算今日已收車但尚未完成的紀錄 |
+| `/api/driver/return-route` | `{ lat, lng }`。後端依登入司機的當日回倉資格與出發路線決定倉庫，回傳導航路線。 |
+
+`GET /api/driver/mileage/today` 回傳當日里程紀錄。已指派車輛且尚未出車時，回傳 `vehicleCumulativeMileageKm` 供出車前顯示。里程回應中的 `gpsStartOdometerKm` 是出車時的累計公里數，`gpsDistanceKm` 是本趟里程，`gpsEndOdometerKm` 是兩者相加後的收車總里程。尚未結算時，收車總里程為空。舊版以 `{ odometer }` 登記的里程請求仍可使用。
+
+當日任務處理完畢且可回倉時，`GET /api/driver/tasks/today` 的 `returnToWarehouse` 提供 `{ routeId, warehouse }`。已收車或仍有待處理站點時，此欄位為空。
 
 ## 即時車隊與異常
 

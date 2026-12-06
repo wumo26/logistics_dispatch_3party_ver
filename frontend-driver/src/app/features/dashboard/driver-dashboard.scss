@@ -662,6 +662,16 @@ h2 {
   overflow: hidden;
 }
 
+.task-return-card {
+  margin-bottom: 12px;
+  padding-bottom: 14px;
+}
+
+.task-return-card .primary-action {
+  width: calc(100% - 32px);
+  margin: 4px 16px 0;
+}
+
 .task-route-heading {
   display: flex;
   align-items: flex-start;
@@ -795,7 +805,6 @@ h2 {
   gap: 6px;
 }
 
-.task-loading-button,
 .task-arrive-button,
 .task-delivery-button {
   display: grid;
@@ -811,8 +820,6 @@ h2 {
   font-weight: 800;
 }
 
-// 點交與抵達都是該站當下的主要動作，用同一種強調樣式
-.task-loading-button,
 .task-arrive-button {
   border-color: #4b8f80;
   color: #d6f4e8;
@@ -931,86 +938,14 @@ h2 {
   resize: vertical;
 }
 
-.loading-item-list {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid rgb(120 207 185 / 28%);
-  border-radius: 6px;
-  background: rgb(7 29 27 / 42%);
-}
-
-.loading-item-list > header,
-.loading-item-list article {
+.delivery-action-panel .delivery-contents-shortage {
   display: flex;
   align-items: center;
-  gap: 9px;
 }
 
-.loading-item-list > header {
-  justify-content: space-between;
-}
-
-.loading-item-list > header strong {
-  color: #d6f4e8;
-  font-size: 12px;
-}
-
-.loading-item-list > header span {
-  color: #9eb8af;
-  font-size: 10px;
-}
-
-.loading-item-list article {
-  align-items: end;
-  padding-top: 8px;
-  border-top: 1px solid rgb(158 184 175 / 18%);
-}
-
-.loading-item-list article > label {
-  flex: 0 0 88px;
-}
-
-.loading-item-list article > .loading-item-check {
-  display: flex;
-  flex: 1 1 120px;
-  align-items: center;
-  gap: 8px;
-}
-
-.delivery-action-panel .loading-item-check input {
+.delivery-action-panel .delivery-contents-shortage input {
   width: 16px;
-  min-width: 16px;
   height: 16px;
-  padding: 0;
-  accent-color: #70d5ba;
-}
-
-.loading-item-check span {
-  display: grid;
-  min-width: 0;
-  gap: 2px;
-}
-
-.loading-item-check strong,
-.loading-item-check small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.loading-item-check strong {
-  color: #edf6f1;
-  font-size: 12px;
-}
-
-.loading-item-check small {
-  color: #9eb8af;
-  font-size: 10px;
-}
-
-.loading-item-list article > .loading-item-note {
-  flex-basis: 120px;
 }
 
 .delivery-action-panel input:focus,
@@ -1173,13 +1108,6 @@ h2 {
   font-size: 11px;
   line-height: 1.4;
 }
-
-.mileage-recalculate-button {
-  justify-self: start;
-  min-height: 36px;
-  margin-top: 2px;
-}
-
 
 .empty-state,
 .profile-list,
@@ -1655,7 +1583,6 @@ dd {
   color: #226c5a;
 }
 
-.driver-app .task-loading-button,
 .driver-app .task-arrive-button {
   border-color: #70aa9c;
   color: #174c40;
@@ -1701,25 +1628,6 @@ dd {
   background: #ffffff;
 }
 
-.driver-app .loading-item-list {
-  border-color: #cde2da;
-  background: #f7fcfa;
-}
-
-.driver-app .loading-item-list > header strong,
-.driver-app .loading-item-check strong {
-  color: #1d392f;
-}
-
-.driver-app .loading-item-list > header span,
-.driver-app .loading-item-check small {
-  color: #617b72;
-}
-
-.driver-app .loading-item-list article {
-  border-color: #dceae5;
-}
-
 .driver-app .delivery-cancel-button {
   border-color: #bfd5cc;
   color: #42635a;
@@ -1754,18 +1662,6 @@ dd {
   border-color: #e0b1ad;
   color: #8a4a4a;
   background: #fbedeb;
-}
-
-@media (max-width: 520px) {
-  .loading-item-list article {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 92px;
-  }
-
-  .loading-item-list article > .loading-item-check,
-  .loading-item-list article > .loading-item-note {
-    grid-column: 1 / -1;
-  }
 }
 
 @media (max-width: 380px) {

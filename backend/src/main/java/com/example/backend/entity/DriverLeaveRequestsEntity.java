@@ -38,7 +38,7 @@ public class DriverLeaveRequestsEntity {
     @Column(name = "driver_id", nullable = false)
     private Long driverId;
 
-    @Column(name = "driver_shift_id", nullable = false)
+    @Column(name = "driver_shift_id")
     private Long driverShiftId;
 
     /** 同一假別一次勾選多天時，共用相同群組編號。單日舊流程可為 null。 */

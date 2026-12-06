@@ -30,6 +30,9 @@ public class ScheduleMonthsEntity {
     @Column
     private LocalDateTime publishedAt;
 
+    @Column(nullable = false)
+    private boolean revisionOpen;
+
     @Version
     @Column(nullable = false)
     private Long version;
@@ -72,6 +75,14 @@ public class ScheduleMonthsEntity {
 
     public void setPublishedAt(LocalDateTime publishedAt) {
         this.publishedAt = publishedAt;
+    }
+
+    public boolean isRevisionOpen() {
+        return revisionOpen;
+    }
+
+    public void setRevisionOpen(boolean revisionOpen) {
+        this.revisionOpen = revisionOpen;
     }
 
     public Long getVersion() {

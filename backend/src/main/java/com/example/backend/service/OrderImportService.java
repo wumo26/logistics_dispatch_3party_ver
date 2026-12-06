@@ -2,6 +2,7 @@ package com.example.backend.service;
 
 import com.example.backend.constants.OrderStatus;
 import com.example.backend.constants.StoreStatus;
+import com.example.backend.dao.ProductsDAO;
 import com.example.backend.dao.StoresDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.dto.request.OrdersBatchDto;
@@ -22,15 +23,18 @@ public class OrderImportService {
     private final OrdersService ordersService;
     private final StoresDAO storesDAO;
     private final WarehousesDAO warehousesDAO;
+    private final ProductsDAO productsDAO;
 
     public OrderImportService(
             OrdersService ordersService,
             StoresDAO storesDAO,
-            WarehousesDAO warehousesDAO
+            WarehousesDAO warehousesDAO,
+            ProductsDAO productsDAO
     ) {
         this.ordersService = ordersService;
         this.storesDAO = storesDAO;
         this.warehousesDAO = warehousesDAO;
+        this.productsDAO = productsDAO;
     }
 
     @Transactional(readOnly = true)
@@ -109,7 +113,7 @@ public class OrderImportService {
         for (int index = 0; index < items.size(); index++) {
             OrderItemDTO item = items.get(index);
             String field = "items[" + index + "]";
-            if (item == null || item.getItemName() == null || item.getItemName().isBlank()) {
+            if (item == null || (item.getProductId() == null && (item.getItemName() == null || item.getItemName().isBlank()))) {
                 errors.add(new OrderImportValidationResponse.RowError(
                         rowNumber, field + ".itemName", "商品名稱不能為空"));
                 continue;
@@ -118,7 +122,10 @@ public class OrderImportService {
                 errors.add(new OrderImportValidationResponse.RowError(
                         rowNumber, field + ".expectedQuantity", "商品數量必須大於 0"));
             }
-            if (item.getUnit() == null || item.getUnit().isBlank()) {
+            if (item.getProductId() != null && !productsDAO.existsById(item.getProductId())) {
+                errors.add(new OrderImportValidationResponse.RowError(rowNumber, field + ".productId", "商品不存在"));
+            }
+            if (item.getProductId() == null && (item.getUnit() == null || item.getUnit().isBlank())) {
                 errors.add(new OrderImportValidationResponse.RowError(
                         rowNumber, field + ".unit", "商品單位不能為空"));
             }

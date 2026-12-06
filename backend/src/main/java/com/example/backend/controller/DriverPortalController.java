@@ -16,14 +16,19 @@ import com.example.backend.dto.respones.PhotoUploadResponse;
 import com.example.backend.service.*;
 import jakarta.validation.Valid;
 import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -48,6 +53,7 @@ public class DriverPortalController {
     private final MileageLogsService mileageLogsService;
     private final DriverExceptionService driverExceptionService;
     private final GPSRouteService gpsRouteService;
+    private final PreTripInspectionService preTripInspectionService;
     private final DriversService driversService;
     private final EmergencyLeaveService emergencyLeaveService;
     private final DeliveryPhotoStorageService deliveryPhotoStorageService;
@@ -64,6 +70,7 @@ public class DriverPortalController {
             MileageLogsService mileageLogsService,
             DriverExceptionService driverExceptionService,
             GPSRouteService gpsRouteService,
+            PreTripInspectionService preTripInspectionService,
             DriversService driversService,
             EmergencyLeaveService emergencyLeaveService,
             DeliveryPhotoStorageService deliveryPhotoStorageService,
@@ -79,6 +86,7 @@ public class DriverPortalController {
         this.mileageLogsService = mileageLogsService;
         this.driverExceptionService = driverExceptionService;
         this.gpsRouteService = gpsRouteService;
+        this.preTripInspectionService = preTripInspectionService;
         this.driversService = driversService;
         this.emergencyLeaveService = emergencyLeaveService;
         this.deliveryPhotoStorageService = deliveryPhotoStorageService;
@@ -134,6 +142,27 @@ public class DriverPortalController {
             @Valid @RequestBody GpsPingDTO dto
     ) {
         return gpsPingsService.savePing(driverId(jwt), dto);
+    }
+
+    @GetMapping("/gps/simulated")
+    public ResponseEntity<GpsPingDTO> findSimulatedGps(@AuthenticationPrincipal Jwt jwt) {
+        return gpsPingsService.findCurrentSimulatedPosition(driverId(jwt))
+                .map(ping -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ping))
+                .orElseGet(() -> ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build());
+    }
+
+    @PostMapping("/gps/simulated")
+    public GpsPingDTO saveSimulatedGps(
+            @AuthenticationPrincipal Jwt jwt,
+            @Valid @RequestBody GpsPingDTO dto
+    ) {
+        return gpsPingsService.saveSimulatedPing(driverId(jwt), dto);
+    }
+
+    @DeleteMapping("/gps/simulated")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void releaseSimulatedGps(@AuthenticationPrincipal Jwt jwt) {
+        gpsPingsService.releaseSimulatedPing(driverId(jwt));
     }
 
     /** 查詢登入司機指定日期範圍內、已發布的班表。 */
@@ -197,7 +226,7 @@ public class DriverPortalController {
         return driverLeaveRequestService.submit(driverId(jwt), request);
     }
 
-    /** 預排請假：同一假別可多選未來上班日，不同假別各自形成一組。 */
+    /** 預排請假可先選尚未建班的未來日期，同一假別可多選。 */
     @PostMapping("/leave-requests/planned-batches")
     public List<DriverLeaveBatchResponse> requestPlannedLeaveBatches(
             @AuthenticationPrincipal Jwt jwt,
@@ -310,19 +339,27 @@ public class DriverPortalController {
         return driverExceptionService.report(driverId(jwt), request);
     }
 
-    /** 記錄今日出車時的里程表讀數。 */
+    /** 查詢今日的出車與收車紀錄。 */
+    @GetMapping("/mileage/today")
+    public ResponseEntity<MileageLogResponse> findTodayMileage(@AuthenticationPrincipal Jwt jwt) {
+        return mileageLogsService.findToday(driverId(jwt))
+                .map(mileage -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(mileage))
+                .orElseGet(() -> ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build());
+    }
+
+    /** 出車時保存車輛已結算的累計里程。 */
     @PostMapping("/mileage/start")
     public MileageLogResponse startMileage(
             @AuthenticationPrincipal Jwt jwt,
-            @Valid @RequestBody MileageRequestDTO request) {
+            @Valid @RequestBody(required = false) MileageRequestDTO request) {
         return mileageLogsService.start(driverId(jwt), request);
     }
 
-    /** 記錄今日收工時的里程表讀數。 */
+    /** 收車並計算自出車起的 GPS 里程。 */
     @PostMapping("/mileage/end")
     public MileageLogResponse endMileage(
             @AuthenticationPrincipal Jwt jwt,
-            @Valid @RequestBody MileageRequestDTO request) {
+            @Valid @RequestBody(required = false) MileageRequestDTO request) {
         return mileageLogsService.end(driverId(jwt), request);
     }
 
@@ -384,8 +421,25 @@ public class DriverPortalController {
     }
 
     @PostMapping("/route")
-    public GPSRouteResponse find(@Valid @RequestBody GPSRouteDTO dto) {
+    public GPSRouteResponse find(@AuthenticationPrincipal Jwt jwt, @RequestParam Long routeId,
+                                 @Valid @RequestBody GPSRouteDTO dto) {
+        preTripInspectionService.requirePassedForDeparture(driverId(jwt), routeId);
         return gpsRouteService.findRoute(dto);
+    }
+
+    @PostMapping("/return-route")
+    public GPSRouteResponse findReturnRoute(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody GpsPingDTO origin) {
+        var destination = driverTasksService.findToday(driverId(jwt)).getReturnToWarehouse();
+        if (destination == null) {
+            throw new IllegalArgumentException("目前無法導航回倉，請確認配送已結束且尚未收車");
+        }
+
+        GPSRouteDTO route = new GPSRouteDTO();
+        route.setFromLat(origin.getLat());
+        route.setFromLng(origin.getLng());
+        route.setToLat(destination.warehouse().getLat());
+        route.setToLng(destination.warehouse().getLng());
+        return gpsRouteService.findRoute(route);
     }
 
 }

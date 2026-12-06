@@ -25,6 +25,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Optional;
 
 @Service
 @Transactional
@@ -100,19 +101,17 @@ public class MileageLogsService {
         if (!mileageLogsDAO.findOpenByVehicleForUpdate(route.getVehicleId()).isEmpty()) {
             throw new IllegalArgumentException("這台車仍有其他司機尚未結束的里程，請完成交接後再出車");
         }
-        if (request.getOdometer() == null) {
-            throw new IllegalArgumentException("出車總里程不能留空");
-        }
         VehiclesEntity vehicle = vehiclesDAO.findByIdForUpdate(route.getVehicleId())
                 .orElseThrow(() -> new EntityNotFoundException("找不到已發布路線的車輛，ID：" + route.getVehicleId()));
-        boolean initialOdometer = vehicle.getCurrentOdometerKm() == null;
+        Integer requestedOdometer = request == null ? null : request.getOdometer();
+        boolean initialOdometer = requestedOdometer != null && vehicle.getCurrentOdometerKm() == null;
         if (initialOdometer) {
-            vehicle.setCurrentOdometerKm(request.getOdometer());
-        } else if (!vehicle.getCurrentOdometerKm().equals(request.getOdometer())) {
+            vehicle.setCurrentOdometerKm(requestedOdometer);
+        } else if (requestedOdometer != null && !requestedOdometer.equals(vehicle.getCurrentOdometerKm())) {
             throw new IllegalArgumentException("出車總里程必須與系統車輛總里程一致，目前為 "
                     + vehicle.getCurrentOdometerKm() + " km");
         }
-        // 司機填的讀數與發布時可能不同；出車前再用最新實際里程及剩餘路程檢查一次。
+        // 出車前再用最新實際里程及剩餘路程檢查保養門檻。
         maintenanceGuard.assertCanStart(route, vehicle);
         if (initialOdometer) vehiclesDAO.save(vehicle);
 
@@ -121,7 +120,11 @@ public class MileageLogsService {
         mileage.setRouteId(route.getId());
         mileage.setVehicleId(route.getVehicleId());
         mileage.setDate(today);
-        mileage.setStartOdometer(request.getOdometer());
+        if (requestedOdometer == null) {
+            mileage.setGpsStartOdometerKm(VehicleMileageSettlementService.cumulativeKilometers(vehicle));
+        } else {
+            mileage.setStartOdometer(requestedOdometer);
+        }
         mileage.setStartTime(now);
         mileage.setGpsDistanceStatus("IN_PROGRESS");
         return toResponse(mileageLogsDAO.save(mileage));
@@ -146,10 +149,10 @@ public class MileageLogsService {
             throw new IllegalStateException("里程紀錄缺少出車資料，無法登記收車里程");
         }
 
-        if (request.getOdometer() == null) {
-            throw new IllegalArgumentException("收車總里程不能留空");
-        }
-        if (mileage.getStartOdometer() != null && request.getOdometer() < mileage.getStartOdometer()) {
+        Integer requestedOdometer = request == null ? null : request.getOdometer();
+        boolean manualReading = mileage.getGpsStartOdometerKm() == null
+                && mileage.getStartOdometer() != null && requestedOdometer != null;
+        if (manualReading && requestedOdometer < mileage.getStartOdometer()) {
             throw new IllegalArgumentException("收車里程不能小於出車里程");
         }
 
@@ -177,15 +180,21 @@ public class MileageLogsService {
         warehouseProximityService.requireWithinWarehouseRadius(
                 driverId, mileage.getRouteId(), now);
 
-        mileage.setEndOdometer(request.getOdometer());
-        mileage.setActualDistanceKm(request.getOdometer() - mileage.getStartOdometer());
         mileage.setEndTime(now);
-
         routeLegMileageService.recordReturnToWarehouse(mileage, now);
-        int updatedVehicles = vehiclesDAO.updateCurrentOdometer(
-                mileage.getVehicleId(), mileage.getStartOdometer(), request.getOdometer());
-        if (updatedVehicles != 1) {
-            throw new IllegalStateException("車輛總里程已變更，請重新確認儀表板讀數");
+        if (manualReading) {
+            mileage.setEndOdometer(requestedOdometer);
+            mileage.setActualDistanceKm(requestedOdometer - mileage.getStartOdometer());
+            int updatedVehicles = vehiclesDAO.updateCurrentOdometer(
+                    mileage.getVehicleId(), mileage.getStartOdometer(), requestedOdometer);
+            if (updatedVehicles != 1) {
+                throw new IllegalStateException("車輛總里程已變更，請重新確認儀表板讀數");
+            }
+        } else if (mileage.getGpsStartOdometerKm() == null) {
+            // 上線前已登記出車的趟次，可保留原讀數並改由 GPS 完成收車。
+            VehiclesEntity vehicle = vehiclesDAO.findByIdForUpdate(mileage.getVehicleId())
+                    .orElseThrow(() -> new EntityNotFoundException("找不到里程紀錄綁定的車輛"));
+            mileage.setGpsStartOdometerKm(VehicleMileageSettlementService.cumulativeKilometers(vehicle));
         }
         vehicleMileageSettlementService.settle(mileage, now);
         emergencyLeaveService.finalizeApprovedHandover(
@@ -234,6 +243,29 @@ public class MileageLogsService {
         return toResponse(mileageLogsDAO.save(mileage));
     }
 
+    @Transactional(readOnly = true)
+    public Optional<MileageLogResponse> findToday(Long driverId) {
+        requireActiveDriver(driverId);
+        LocalDate today = LocalDate.now(TAIPEI);
+        return mileageLogsDAO.findByDriverIdAndDate(driverId, today)
+                .map(this::toResponse)
+                .or(() -> routesDAO.findByDateAndDriverIdAndStatusOrderByIdAsc(today, driverId, RouteStatus.PUBLISHED)
+                        .stream().filter(route -> route.getVehicleId() != null)
+                        .findFirst().flatMap(route -> vehiclesDAO.findById(route.getVehicleId())
+                                .map(vehicle -> departureMileagePreview(driverId, today, route, vehicle))));
+    }
+
+    private MileageLogResponse departureMileagePreview(
+            Long driverId, LocalDate today, RoutesEntity route, VehiclesEntity vehicle) {
+        MileageLogResponse response = new MileageLogResponse();
+        response.setDriverId(driverId);
+        response.setDate(today);
+        response.setRouteId(route.getId());
+        response.setVehicleId(route.getVehicleId());
+        response.setVehicleCumulativeMileageKm(VehicleMileageSettlementService.cumulativeKilometers(vehicle));
+        return response;
+    }
+
     private DriversEntity requireActiveDriver(Long driverId) {
         DriversEntity driver = driversDAO.findById(driverId)
                 .orElseThrow(() -> new EntityNotFoundException("找不到司機，ID：" + driverId));
@@ -262,6 +294,8 @@ public class MileageLogsService {
         response.setDate(mileage.getDate());
         response.setStartOdometer(mileage.getStartOdometer());
         response.setEndOdometer(mileage.getEndOdometer());
+        response.setGpsStartOdometerKm(mileage.getGpsStartOdometerKm());
+        response.setGpsEndOdometerKm(mileage.getGpsEndOdometerKm());
         response.setStartMileagePhotoUrl(mileage.getStartMileagePhotoUrl());
         response.setEndMileagePhotoUrl(mileage.getEndMileagePhotoUrl());
         response.setStartTime(mileage.getStartTime());

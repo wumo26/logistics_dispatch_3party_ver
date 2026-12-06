@@ -10,6 +10,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -17,6 +18,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -36,23 +38,26 @@ class DispatchGuardServiceTest {
     private OrdersDAO ordersDAO;
     private VehiclesDAO vehiclesDAO;
     private ScheduleMonthsDAO scheduleMonthsDAO;
+    private DriverShiftsDAO driverShiftsDAO;
+    private AttendanceRecordsDAO attendanceRecordsDAO;
     private DispatchGuardService guard;
+    private LocalDate date;
 
     @BeforeEach
     void setUp() {
         routesDAO = mock(RoutesDAO.class);
-        DriverShiftsDAO driverShiftsDAO = mock(DriverShiftsDAO.class);
+        driverShiftsDAO = mock(DriverShiftsDAO.class);
         DriversDAO driversDAO = mock(DriversDAO.class);
         ordersDAO = mock(OrdersDAO.class);
         vehiclesDAO = mock(VehiclesDAO.class);
         scheduleMonthsDAO = mock(ScheduleMonthsDAO.class);
+        attendanceRecordsDAO = mock(AttendanceRecordsDAO.class);
 
-        when(routesDAO.findByDateForUpdate(DATE)).thenReturn(routes);
-        when(driverShiftsDAO.findAllByWorkDate(DATE)).thenReturn(shifts);
         when(driversDAO.findAllById(any())).thenReturn(drivers);
-        givenMonth(ScheduleStatus.PUBLISHED);
+        givenPublishDate(DATE);
 
-        guard = new DispatchGuardService(driverShiftsDAO, driversDAO, routesDAO, ordersDAO, vehiclesDAO, scheduleMonthsDAO);
+        guard = new DispatchGuardService(
+                driverShiftsDAO, driversDAO, routesDAO, ordersDAO, vehiclesDAO, scheduleMonthsDAO, attendanceRecordsDAO);
     }
 
     @Test
@@ -62,6 +67,54 @@ class DispatchGuardServiceTest {
         givenRoute(10L, "TN-2001", 1L, 5, OrderStatus.CONFIRMED);
 
         assertDoesNotThrow(() -> guard.assertCanPublish(DATE));
+    }
+
+    @Test
+    void 今日有待配送任務的草稿只能發布給已上班且尚未下班的司機() {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Taipei"));
+        givenPublishDate(today);
+        givenDriver(1L, "王小明", true);
+        givenShift(1L, ShiftType.WORK, null);
+        givenRoute(10L, "TN-2001", 1L, 5, OrderStatus.CONFIRMED);
+
+        assertTrue(publishFailure().contains("尚未打上班卡"));
+
+        AttendanceRecordsEntity attendance = new AttendanceRecordsEntity();
+        attendance.setClockInAt(today.atTime(8, 0));
+        attendance.setClockOutAt(today.atTime(17, 0));
+        when(attendanceRecordsDAO.findForUpdate(1L, today)).thenReturn(Optional.of(attendance));
+
+        assertTrue(publishFailure().contains("已打下班卡"));
+
+        attendance.setClockOutAt(null);
+        assertDoesNotThrow(() -> guard.assertCanPublish(today));
+    }
+
+    @Test
+    void 今日已發布或已完成的路線不重驗出勤() {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Taipei"));
+        givenPublishDate(today);
+        givenDriver(1L, "王小明", true);
+        givenDriver(2L, "張天明", true);
+        givenShift(1L, ShiftType.WORK, null);
+        givenShift(2L, ShiftType.WORK, null);
+        givenRoute(10L, "TN-2001", 1L, 5, OrderStatus.CONFIRMED).setStatus(RouteStatus.PUBLISHED);
+        givenRoute(11L, "TN-2002", 2L, 5, OrderStatus.COMPLETED);
+
+        assertDoesNotThrow(() -> guard.assertCanPublish(today));
+        verifyNoInteractions(attendanceRecordsDAO);
+    }
+
+    @Test
+    void 未來路線可先發布且不驗證當天打卡() {
+        LocalDate tomorrow = LocalDate.now(ZoneId.of("Asia/Taipei")).plusDays(1);
+        givenPublishDate(tomorrow);
+        givenDriver(1L, "王小明", true);
+        givenShift(1L, ShiftType.WORK, null);
+        givenRoute(10L, "TN-2001", 1L, 5, OrderStatus.CONFIRMED);
+
+        assertDoesNotThrow(() -> guard.assertCanPublish(tomorrow));
+        verifyNoInteractions(attendanceRecordsDAO);
     }
 
     @Test
@@ -140,7 +193,7 @@ class DispatchGuardServiceTest {
 
     @Test
     void 月班表不存在_也擋下() {
-        when(scheduleMonthsDAO.findByScheduleMonth(LocalDate.of(2026, 9, 1))).thenReturn(Optional.empty());
+        when(scheduleMonthsDAO.findForUpdateByScheduleMonth(LocalDate.of(2026, 9, 1))).thenReturn(Optional.empty());
         givenDriver(1L, "王小明", true);
         givenShift(1L, ShiftType.WORK, null);
         givenRoute(10L, "TN-2001", 1L, 5, OrderStatus.CONFIRMED);
@@ -220,14 +273,21 @@ class DispatchGuardServiceTest {
     }
 
     private String publishFailure() {
-        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> guard.assertCanPublish(DATE));
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> guard.assertCanPublish(date));
         return e.getMessage();
+    }
+
+    private void givenPublishDate(LocalDate date) {
+        this.date = date;
+        when(routesDAO.findByDateForUpdate(date)).thenReturn(routes);
+        when(driverShiftsDAO.findAllByWorkDate(date)).thenReturn(shifts);
+        givenMonth(ScheduleStatus.PUBLISHED);
     }
 
     private void givenMonth(ScheduleStatus status) {
         ScheduleMonthsEntity month = new ScheduleMonthsEntity();
         month.setStatus(status);
-        when(scheduleMonthsDAO.findByScheduleMonth(LocalDate.of(2026, 9, 1))).thenReturn(Optional.of(month));
+        when(scheduleMonthsDAO.findForUpdateByScheduleMonth(date.withDayOfMonth(1))).thenReturn(Optional.of(month));
     }
 
     private void givenDriver(Long id, String name, boolean active) {
@@ -241,7 +301,7 @@ class DispatchGuardServiceTest {
     private void givenShift(Long driverId, ShiftType type, String reason) {
         DriverShiftsEntity shift = new DriverShiftsEntity();
         shift.setDriverId(driverId);
-        shift.setWorkDate(DATE);
+        shift.setWorkDate(date);
         shift.setShiftType(type);
         shift.setChangeReason(reason);
         shifts.add(shift);
@@ -251,7 +311,7 @@ class DispatchGuardServiceTest {
     private RoutesEntity givenRoute(Long routeId, String plate, Long driverId, int boxes, OrderStatus orderStatus) {
         RoutesEntity route = new RoutesEntity();
         route.setId(routeId);
-        route.setDate(DATE);
+        route.setDate(date);
         route.setVehicleId(routeId + 100);
         route.setDriverId(driverId);
         route.setStatus(RouteStatus.DRAFT);

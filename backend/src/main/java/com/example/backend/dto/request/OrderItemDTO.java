@@ -1,6 +1,7 @@
 package com.example.backend.dto.request;
 
-import jakarta.validation.constraints.NotBlank;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
@@ -11,11 +12,12 @@ import java.time.LocalDateTime;
 public class OrderItemDTO {
 
     private Long id;
+    @Positive(message = "商品 ID 必須大於 0")
+    private Long productId;
 
     @Size(max = 50, message = "商品代碼不能超過 50 字元")
     private String productCode;
 
-    @NotBlank(message = "商品名稱不能為空")
     @Size(max = 100, message = "商品名稱不能超過 100 字元")
     private String itemName;
 
@@ -23,7 +25,6 @@ public class OrderItemDTO {
     @Positive(message = "商品數量必須大於 0")
     private Integer expectedQuantity;
 
-    @NotBlank(message = "商品單位不能為空")
     @Size(max = 20, message = "商品單位不能超過 20 字元")
     private String unit = "件";
 
@@ -39,6 +40,20 @@ public class OrderItemDTO {
     private String loadingNotes;
 
     private boolean loadingMismatchReported;
+
+    @JsonIgnore
+    @AssertTrue(message = "請選擇商品，既有明細需保留商品名稱和單位")
+    public boolean isProductDetailsValid() {
+        return productId != null || (itemName != null && !itemName.isBlank() && unit != null && !unit.isBlank());
+    }
+
+    public Long getProductId() {
+        return productId;
+    }
+
+    public void setProductId(Long productId) {
+        this.productId = productId;
+    }
 
     public boolean isLoadingMismatchReported() {
         return loadingMismatchReported;

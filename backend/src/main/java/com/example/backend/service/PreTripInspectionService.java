@@ -23,13 +23,12 @@ public class PreTripInspectionService {
     private final PreTripInspectionDAO inspections;
     private final RoutesDAO routes;
     private final DriversDAO drivers;
-    private final MileageLogsDAO mileage;
     private final OrdersDAO orders;
     private final PreTripPhotoStorageService photos;
     public PreTripInspectionService(PreTripInspectionDAO inspections, RoutesDAO routes, DriversDAO drivers,
-                                    MileageLogsDAO mileage, OrdersDAO orders, PreTripPhotoStorageService photos) {
+                                    OrdersDAO orders, PreTripPhotoStorageService photos) {
         this.inspections = inspections; this.routes = routes; this.drivers = drivers;
-        this.mileage = mileage; this.orders = orders; this.photos = photos;
+        this.orders = orders; this.photos = photos;
     }
 
     public record Result(Long id, Long routeId, Long vehicleId, boolean completed, boolean passed,
@@ -38,8 +37,8 @@ public class PreTripInspectionService {
     @Transactional(readOnly = true)
     public Result find(Long driverId, Long routeId) {
         RoutesEntity route = authorize(driverId, routeId, false, true);
-        return latest(route).map(this::result).orElse(new Result(null, routeId, route.getVehicleId(), false, false,
-                null, null, "請先完成酒測、車輛檢點、行車紀錄器檢查及照片，再進行倉庫點交"));
+        return latest(route).map(record -> result(routeId, record)).orElse(new Result(null, routeId, route.getVehicleId(), false, false,
+                null, null, "出車前請完成酒測、車輛檢點、行車紀錄器檢查及照片"));
     }
 
     public Result submit(Long driverId, PreTripInspectionRequest request, MultipartFile alcohol,
@@ -62,7 +61,7 @@ public class PreTripInspectionService {
             // 此處是系統採用的零酒精出車規則，不宣稱為法定門檻。
             record.passed = request.alcoholMgL().compareTo(BigDecimal.ZERO) == 0;
             record.submittedAt = LocalDateTime.now(TAIPEI);
-            Result response = result(inspections.saveAndFlush(record));
+            Result response = result(route.getId(), inspections.saveAndFlush(record));
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCompletion(int status) {
                     if (status != STATUS_COMMITTED) stored.forEach(photos::discard);
@@ -72,7 +71,7 @@ public class PreTripInspectionService {
         } catch (RuntimeException e) { stored.forEach(photos::discard); throw e; }
     }
 
-    /** 點交必須在發布期間，與撤回共用路線鎖。 */
+    /** 新配送作業須通過安全檢查，並與撤回共用路線鎖。 */
     public RoutesEntity requirePassed(Long driverId, Long routeId) {
         return requirePassed(authorize(driverId, routeId, true, false));
     }
@@ -83,19 +82,14 @@ public class PreTripInspectionService {
     }
 
     private RoutesEntity requirePassed(RoutesEntity route) {
-        if (latest(route).filter(record -> record.passed).isEmpty())
-            throw new IllegalArgumentException("點交前安全檢查尚未通過，請先完成酒測、車輛檢點、行車紀錄器與三張照片");
+        if (!hasPassed(route))
+            throw new IllegalArgumentException("出車安全檢查尚未通過，請先完成酒測、車輛檢點、行車紀錄器與三張照片");
         return route;
     }
 
-    /** 未執行的檢查作廢。已接貨或已有出車里程時，保留檢查紀錄。 */
-    public void prepareWithdraw(LocalDate date) {
-        for (RoutesEntity route : routes.findByDateForUpdate(date)) {
-            if (route.getStatus() != RouteStatus.PUBLISHED) continue;
-            if (driverHasCargo(route, true) || !mileage.findAllByRouteIdOrderByStartTimeAsc(route.getId()).isEmpty()) continue;
-            for (PreTripInspection record : inspections.findByRouteIdAndInvalidatedAtIsNull(route.getId()))
-                record.invalidatedAt = LocalDateTime.now(TAIPEI);
-        }
+    @Transactional(readOnly = true)
+    public boolean hasPassed(RoutesEntity route) {
+        return latest(route).map(record -> record.passed).orElse(false);
     }
 
     @Transactional(readOnly = true)
@@ -124,11 +118,11 @@ public class PreTripInspectionService {
                 .anyMatch(order -> order.getStatus().isInDriverCustody());
     }
     private Optional<PreTripInspection> latest(RoutesEntity route) {
-        return inspections.findFirstByRouteIdAndDriverIdAndVehicleIdAndRouteVersionAndInvalidatedAtIsNullOrderByIdDesc(
-                route.getId(), route.getDriverId(), route.getVehicleId(), route.getVersion());
+        return inspections.findFirstByDriverIdAndVehicleIdAndWorkDateAndInvalidatedAtIsNullOrderByIdDesc(
+                route.getDriverId(), route.getVehicleId(), route.getDate());
     }
-    private Result result(PreTripInspection record) {
-        return new Result(record.id, record.routeId, record.vehicleId, true, record.passed, record.alcoholMgL, record.submittedAt,
-                record.passed ? "檢查已通過，可以進行倉庫點交" : "酒測非 0.00 mg/L，禁止點交與出車，請通知主管撤回任務");
+    private Result result(Long routeId, PreTripInspection record) {
+        return new Result(record.id, routeId, record.vehicleId, true, record.passed, record.alcoholMgL, record.submittedAt,
+                record.passed ? "檢查已通過，可以出車" : "酒測非 0.00 mg/L，禁止出車，請通知主管撤回任務");
     }
 }

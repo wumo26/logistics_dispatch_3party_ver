@@ -11,7 +11,10 @@ import {
 } from 'react';
 
 type Source = '預設位置' | '真實 GPS' | '搖桿模擬' | '手動輸入';
-type Position = { lat: number; lng: number; accuracy: number | null; source: Source; capturedAt: Date };
+type Coordinates = { lat: number; lng: number };
+type Position = Coordinates & { accuracy: number | null; source: Source; capturedAt: Date };
+type PositionTrack = { position: Position; origin: Coordinates; trail: Position[] };
+type CoordinateField = 'lat' | 'lng';
 type Log = {
   id: number; time: Date; method: string; path: string; status: number | null;
   ok: boolean; duration: number; request?: unknown; response?: unknown; error?: string;
@@ -24,14 +27,54 @@ type Attendance = { status?: string; gpsAllowed?: boolean; clockInAt?: string; c
 
 const DEFAULT_API = 'http://localhost:8080';
 const DEFAULT_POSITION: Position = {
-  lat: 25.047817, lng: 121.517053, accuracy: null,
+  lat: 22.6524, lng: 120.2850, accuracy: null,
   source: '預設位置', capturedAt: new Date(0),
 };
+const METERS_PER_DEGREE = 111_320;
+const MAP_RADIUS_METERS = 100;
+const MAP_FOLLOW_THRESHOLD_METERS = MAP_RADIUS_METERS * .8;
+const GPS_REPORT_INTERVAL_MS = 1_000;
+const SIMULATION_KEEPALIVE_MS = 8_000;
+const SIMULATED_GPS_PATH = '/api/driver/gps/simulated';
 const STEPS = [1, 5, 10, 25, 50];
 const time = (value: Date) => new Intl.DateTimeFormat('zh-TW', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
 }).format(value);
 const coordinate = (value: number) => Number.isFinite(value) ? value.toFixed(6) : '—';
+
+function metersPerLongitudeDegree(latitude: number) {
+  return METERS_PER_DEGREE * Math.max(.01, Math.cos(latitude * Math.PI / 180));
+}
+
+function positionOffset(origin: Coordinates, point: Coordinates) {
+  const longitudeDifference = (point.lng - origin.lng + 540) % 360 - 180;
+  return {
+    east: longitudeDifference * metersPerLongitudeDegree(origin.lat),
+    north: (point.lat - origin.lat) * METERS_PER_DEGREE,
+  };
+}
+
+function mapPointStyle(origin: Coordinates, point: Coordinates) {
+  const { east, north } = positionOffset(origin, point);
+  return {
+    left: `${50 + east * 50 / MAP_RADIUS_METERS}%`,
+    top: `${50 - north * 50 / MAP_RADIUS_METERS}%`,
+  };
+}
+
+function withinMapView(origin: Coordinates, point: Coordinates) {
+  const { east, north } = positionOffset(origin, point);
+  return Math.max(Math.abs(east), Math.abs(north)) <= MAP_FOLLOW_THRESHOLD_METERS;
+}
+
+function trackPosition(track: PositionTrack, next: Position, resetTrail = false): PositionTrack {
+  let origin = track.origin;
+  if (!withinMapView(origin, next)) {
+    origin = withinMapView(track.position, next) ? track.position : next;
+  }
+  const trail = resetTrail ? [next] : [...track.trail.slice(-17), next];
+  return { position: next, origin, trail };
+}
 
 function geoMessage(error: GeolocationPositionError) {
   if (error.code === error.PERMISSION_DENIED) return '定位權限被拒絕，請在瀏覽器網址列允許位置權限。';
@@ -73,8 +116,13 @@ export default function Home() {
   const [authBusy, setAuthBusy] = useState(false);
   const [attendance, setAttendance] = useState<Attendance | null>(null);
   const [attendanceBusy, setAttendanceBusy] = useState(false);
-  const [position, setPosition] = useState<Position>(DEFAULT_POSITION);
-  const [trail, setTrail] = useState<Position[]>([DEFAULT_POSITION]);
+  const [{ position, origin, trail }, setTrack] = useState<PositionTrack>({
+    position: DEFAULT_POSITION,
+    origin: DEFAULT_POSITION,
+    trail: [DEFAULT_POSITION],
+  });
+  const [coordinateDraft, setCoordinateDraft] = useState<Partial<Record<CoordinateField, string>>>({});
+  const [coordinateError, setCoordinateError] = useState('');
   const [stepMeters, setStepMeters] = useState(5);
   const [autoSend, setAutoSend] = useState(false);
   const [watching, setWatching] = useState(false);
@@ -88,9 +136,12 @@ export default function Home() {
 
   const logId = useRef(0);
   const watchId = useRef<number | null>(null);
+  const locationRequestId = useRef(0);
   const stickTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const stickDirection = useRef({ x: 0, y: 0 });
-  const canAutoSend = useRef(false);
+  const lastGpsAttempt = useRef<{ position: Position; startedAt: number } | null>(null);
+  const gpsRequest = useRef<Promise<void> | null>(null);
+  const simulatedGpsActive = useRef(false);
   const sendRef = useRef<() => Promise<void>>(async () => undefined);
 
   useEffect(() => {
@@ -112,7 +163,7 @@ export default function Home() {
 
   async function request<T>(
     path: string,
-    options: { method?: string; body?: unknown; authenticated?: boolean } = {},
+    options: { method?: string; body?: unknown; authenticated?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ ok: boolean; status: number | null; data: T | unknown }> {
     const method = options.method ?? 'GET';
     const started = performance.now();
@@ -122,6 +173,7 @@ export default function Home() {
       if (options.authenticated !== false && token) headers.Authorization = `Bearer ${token}`;
       const response = await fetch(`${apiBase.trim().replace(/\/$/, '')}${path}`, {
         method, headers,
+        signal: options.signal,
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
       });
       const raw = await response.text();
@@ -176,7 +228,10 @@ export default function Home() {
   }
 
   function logout() {
+    void stopSimulation();
     setToken(''); setDriver(null); setAttendance(null); setAutoSend(false);
+    setLastSent(null);
+    lastGpsAttempt.current = null;
     sessionStorage.removeItem('gps-tester-token');
   }
 
@@ -197,9 +252,7 @@ export default function Home() {
   }
 
   function apply(next: Position, resetTrail = false) {
-    setPosition(next);
-    setTrail((items) => resetTrail ? [next] : [...items, next].slice(-18));
-    canAutoSend.current = true;
+    setTrack((track) => trackPosition(track, next, resetTrail));
   }
 
   function applyBrowserPosition(value: GeolocationPosition, resetTrail = true) {
@@ -212,18 +265,36 @@ export default function Home() {
 
   function locateOnce() {
     if (!('geolocation' in navigator)) return setGeoError('這個瀏覽器不支援定位功能。');
+    const requestId = ++locationRequestId.current;
     setLocating(true); setGeoError('');
     navigator.geolocation.getCurrentPosition(
-      (value) => { applyBrowserPosition(value); setLocating(false); },
-      (error) => { setGeoError(geoMessage(error)); setLocating(false); },
+      (value) => {
+        if (requestId !== locationRequestId.current) return;
+        applyBrowserPosition(value);
+        setLocating(false);
+      },
+      (error) => {
+        if (requestId !== locationRequestId.current) return;
+        setGeoError(geoMessage(error));
+        setLocating(false);
+      },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
     );
   }
 
+  function stopLiveLocation() {
+    locationRequestId.current++;
+    setLocating(false);
+    if (watchId.current === null) return;
+    navigator.geolocation.clearWatch(watchId.current);
+    watchId.current = null;
+    setWatching(false);
+  }
+
   function toggleWatch() {
     if (watching) {
-      if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
-      watchId.current = null; setWatching(false); return;
+      stopLiveLocation();
+      return;
     }
     if (!('geolocation' in navigator)) return setGeoError('這個瀏覽器不支援定位功能。');
     setGeoError('');
@@ -236,17 +307,16 @@ export default function Home() {
   }
 
   function moveBy(east: number, north: number) {
-    setPosition((current) => {
-      const radians = current.lat * Math.PI / 180;
+    const capturedAt = new Date();
+    setTrack((track) => {
+      const current = track.position;
       const next: Position = {
-        lat: Math.max(-90, Math.min(90, current.lat + north / 111_320)),
-        lng: Math.max(-180, Math.min(180, current.lng + east / (111_320 * Math.max(.01, Math.cos(radians))))),
-        accuracy: null, source: '搖桿模擬', capturedAt: new Date(),
+        lat: Math.max(-90, Math.min(90, current.lat + north / METERS_PER_DEGREE)),
+        lng: Math.max(-180, Math.min(180, current.lng + east / metersPerLongitudeDegree(current.lat))),
+        accuracy: null, source: '搖桿模擬', capturedAt,
       };
-      setTrail((items) => [...items, next].slice(-18));
-      return next;
+      return trackPosition(track, next);
     });
-    canAutoSend.current = true;
   }
 
   function nudge(x: number, y: number) {
@@ -267,6 +337,8 @@ export default function Home() {
   }
 
   function startStick(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    stopLiveLocation();
     event.currentTarget.setPointerCapture(event.pointerId);
     updateStick(event);
     nudge(stickDirection.current.x, stickDirection.current.y);
@@ -285,36 +357,106 @@ export default function Home() {
       arrowleft: [-stepMeters, 0], a: [-stepMeters, 0], arrowright: [stepMeters, 0], d: [stepMeters, 0],
     };
     const direction = directions[event.key.toLowerCase()];
-    if (direction) { event.preventDefault(); moveBy(direction[0], direction[1]); }
+    if (direction) {
+      event.preventDefault();
+      stopLiveLocation();
+      moveBy(direction[0], direction[1]);
+    }
   }
 
-  function edit(field: 'lat' | 'lng', raw: string) {
-    const value = Number(raw);
-    if (!Number.isFinite(value)) return;
-    const max = field === 'lat' ? 90 : 180;
-    apply({ ...position, [field]: Math.max(-max, Math.min(max, value)), accuracy: null, source: '手動輸入', capturedAt: new Date() });
+  function editCoordinate(field: CoordinateField, value: string) {
+    setCoordinateDraft((draft) => ({ ...draft, [field]: value }));
+    setCoordinateError('');
+  }
+
+  function jumpToCoordinate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const rawLat = coordinateDraft.lat ?? String(position.lat);
+    const rawLng = coordinateDraft.lng ?? String(position.lng);
+    const lat = Number(rawLat);
+    const lng = Number(rawLng);
+    if (!rawLat || !rawLng || !Number.isFinite(lat) || !Number.isFinite(lng)
+        || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      setCoordinateError('請輸入有效座標。緯度須介於 -90 到 90，經度須介於 -180 到 180。');
+      return;
+    }
+
+    stopLiveLocation();
+    stopStick();
+    setGeoError('');
+    setCoordinateError('');
+    setCoordinateDraft({});
+    apply({ lat, lng, accuracy: null, source: '手動輸入', capturedAt: new Date() }, true);
+  }
+
+  async function releaseSimulation() {
+    if (!simulatedGpsActive.current) return;
+    simulatedGpsActive.current = false;
+    await request(SIMULATED_GPS_PATH, { method: 'DELETE', signal: AbortSignal.timeout(5_000) });
+  }
+
+  function stopSimulation() {
+    if (!gpsRequest.current && !simulatedGpsActive.current) return;
+    setSending(true);
+    const stop = (gpsRequest.current ?? Promise.resolve()).then(releaseSimulation).finally(() => {
+      if (gpsRequest.current === stop) {
+        gpsRequest.current = null;
+        setSending(false);
+      }
+    });
+    gpsRequest.current = stop;
+  }
+
+  function changeAutoSend(enabled: boolean) {
+    setAutoSend(enabled);
+    if (!enabled) {
+      lastGpsAttempt.current = null;
+      void stopSimulation();
+    }
   }
 
   async function sendGps() {
-    if (!token || sending) return;
+    if (!token || gpsRequest.current) return;
     setSending(true);
     const snapshot = { ...position, capturedAt: new Date() };
-    const result = await request('/api/driver/gps', {
-      method: 'POST', body: { lat: snapshot.lat, lng: snapshot.lng },
+    const isSimulated = snapshot.source !== '真實 GPS';
+    lastGpsAttempt.current = { position: snapshot, startedAt: performance.now() };
+
+    const upload = (async () => {
+      if (!isSimulated) await releaseSimulation();
+      const result = await request(isSimulated ? SIMULATED_GPS_PATH : '/api/driver/gps', {
+        method: 'POST',
+        body: { lat: snapshot.lat, lng: snapshot.lng },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (result.ok) {
+        simulatedGpsActive.current = isSimulated;
+        setLastSent(snapshot);
+      }
+    })().finally(() => {
+      if (gpsRequest.current === upload) {
+        gpsRequest.current = null;
+        setSending(false);
+      }
     });
-    setSending(false);
-    if (result.ok) setLastSent(snapshot);
+    gpsRequest.current = upload;
+    await upload;
   }
 
   useEffect(() => { sendRef.current = sendGps; });
   useEffect(() => {
-    if (!autoSend || !token || !canAutoSend.current) return;
+    if (!autoSend || !token || sending) return;
+    const last = lastGpsAttempt.current;
+    const unchanged = last?.position.lat === position.lat && last.position.lng === position.lng
+      && last.position.source === position.source;
+    if (unchanged && !simulatedGpsActive.current) return;
+    const interval = unchanged ? SIMULATION_KEEPALIVE_MS : GPS_REPORT_INTERVAL_MS;
+    const delay = last ? Math.max(0, last.startedAt + interval - performance.now()) : 0;
     const timer = window.setTimeout(() => {
-      canAutoSend.current = false;
       void sendRef.current();
-    }, 550);
+    }, delay);
     return () => clearTimeout(timer);
-  }, [autoSend, token, position.lat, position.lng]);
+  }, [autoSend, token, position, sending]);
 
   const connectionLabel = { idle: '尚未檢查', checking: '檢查中', online: 'API 在線', offline: '無法連線' }[connection];
   const responseMessage = selectedLog ? selectedLog.error ?? messageOf(selectedLog.response) : null;
@@ -341,20 +483,48 @@ export default function Home() {
             </div>
           </div>
 
-          <div className="coordinate-grid" aria-label="目前經緯度">
-            <label><span>LAT 緯度</span><input type="number" min="-90" max="90" step="0.000001" value={position.lat} onChange={(event) => edit('lat', event.target.value)} /></label>
-            <span className="coordinate-divider" aria-hidden="true" />
-            <label><span>LNG 經度</span><input type="number" min="-180" max="180" step="0.000001" value={position.lng} onChange={(event) => edit('lng', event.target.value)} /></label>
-          </div>
+          <form aria-label="移到指定座標" onSubmit={jumpToCoordinate} noValidate>
+            <div className="coordinate-grid">
+              <label>
+                <span>LAT 緯度</span>
+                <input type="number" inputMode="decimal" min="-90" max="90" step="any" required
+                  value={coordinateDraft.lat ?? coordinate(position.lat)}
+                  onChange={(event) => editCoordinate('lat', event.target.value)}
+                  aria-describedby={coordinateError ? 'coordinate-error' : undefined} />
+              </label>
+              <span className="coordinate-divider" aria-hidden="true" />
+              <label>
+                <span>LNG 經度</span>
+                <input type="number" inputMode="decimal" min="-180" max="180" step="any" required
+                  value={coordinateDraft.lng ?? coordinate(position.lng)}
+                  onChange={(event) => editCoordinate('lng', event.target.value)}
+                  aria-describedby={coordinateError ? 'coordinate-error' : undefined} />
+              </label>
+            </div>
+            <div className="coordinate-actions">
+              {coordinateError && <p id="coordinate-error" role="alert">{coordinateError}</p>}
+              <button className="secondary-button coordinate-jump" type="submit">移到此座標</button>
+            </div>
+          </form>
 
           <div className="signal-map" aria-label="位置移動視覺區">
             <span className="map-label north">N</span><span className="map-label east">E</span>
             <span className="map-label south">S</span><span className="map-label west">W</span>
             <div className="map-ring ring-one" /><div className="map-ring ring-two" />
             <div className="map-axis horizontal" /><div className="map-axis vertical" />
-            {trail.slice(-7, -1).map((point, index, points) => <span className="trail-dot" key={`${point.capturedAt.getTime()}-${index}`} style={{ left: `${42 + (index + 1) / Math.max(1, points.length) * 8}%`, top: `${55 - ((index % 3) - 1) * 4}%`, opacity: .18 + index * .1 }} />)}
-            <div className="position-marker"><span className="marker-pulse" /><span className="marker-core" /></div>
-            <div className="map-readout"><span>位置精度</span><strong>{position.accuracy ? `± ${Math.round(position.accuracy)} m` : '模擬座標'}</strong></div>
+            <div className="position-plot" key={`${origin.lat},${origin.lng}`} aria-hidden="true">
+              {trail.slice(-7, -1).map((point, index) => (
+                <span className="trail-dot" key={`${point.capturedAt.getTime()}-${index}`}
+                  style={{ ...mapPointStyle(origin, point), opacity: .25 + index * .1 }} />
+              ))}
+              <div className="position-marker" style={mapPointStyle(origin, position)}>
+                <span className="marker-pulse" /><span className="marker-core" />
+              </div>
+            </div>
+            <div className="map-readout">
+              <span>{position.accuracy === null ? '目前座標' : `位置精度 ± ${Math.round(position.accuracy)} m`}</span>
+              <strong>{coordinate(position.lat)}, {coordinate(position.lng)}</strong>
+            </div>
             <a className="map-link" href={`https://www.google.com/maps?q=${position.lat},${position.lng}`} target="_blank" rel="noreferrer">在地圖查看 ↗</a>
           </div>
 
@@ -402,18 +572,19 @@ export default function Home() {
             </div>
             <div className="joystick-area">
               <div className="joystick-base" role="application" aria-label="位置模擬搖桿，可拖曳或使用方向鍵與 WASD" tabIndex={0}
-                onPointerDown={startStick} onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) updateStick(event); }} onPointerUp={stopStick} onPointerCancel={stopStick} onKeyDown={stickKey}>
+                onPointerDown={startStick} onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) updateStick(event); }}
+                onPointerUp={stopStick} onPointerCancel={stopStick} onLostPointerCapture={stopStick} onKeyDown={stickKey}>
                 <span className="joystick-n">N</span><span className="joystick-e">E</span><span className="joystick-s">S</span><span className="joystick-w">W</span>
                 <div className="joystick-knob" style={{ transform: `translate(calc(-50% + ${stick.x * 54}px), calc(-50% + ${stick.y * 54}px))` }}><span /></div>
               </div>
               <div className="position-summary"><span>模擬後座標</span><strong>{coordinate(position.lat)}</strong><strong>{coordinate(position.lng)}</strong><small>拖曳搖桿，或使用方向鍵 / WASD</small></div>
             </div>
             <label className={`toggle-row ${!token ? 'disabled' : ''}`}>
-              <span><strong>位置變更後自動送出</strong><small>停止移動 0.55 秒後呼叫 API</small></span>
-              <input type="checkbox" checked={autoSend} onChange={(event) => setAutoSend(event.target.checked)} disabled={!token} /><span className="toggle-track" aria-hidden="true"><span /></span>
+              <span><strong>位置變更後自動送出</strong><small>移動時最多每秒回報一次</small></span>
+              <input type="checkbox" checked={autoSend} onChange={(event) => changeAutoSend(event.target.checked)} disabled={!token} /><span className="toggle-track" aria-hidden="true"><span /></span>
             </label>
             <button className="send-button" type="button" onClick={sendGps} disabled={!token || sending}>
-              <span className="send-icon" aria-hidden="true">⌁</span><span><strong>{sending ? '傳送中…' : '送出目前 GPS'}</strong><small>POST /api/driver/gps</small></span><span aria-hidden="true">→</span>
+              <span className="send-icon" aria-hidden="true">⌁</span><span><strong>{sending ? '傳送中…' : '送出目前 GPS'}</strong><small>{position.source === '真實 GPS' ? '真實定位' : '更新主管地圖上的模擬位置'}</small></span><span aria-hidden="true">→</span>
             </button>
             {!token && <p className="inline-alert">請先登入司機帳號，再送出座標。</p>}
             {lastSent && <p className="last-sent">✓ {time(lastSent.capturedAt)} 已成功寫入 {coordinate(lastSent.lat)}, {coordinate(lastSent.lng)}</p>}

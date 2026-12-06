@@ -27,8 +27,13 @@
       [showDriverPoints]="showDriverPoints()"
       [routeLines]="routeLines()"
       [showRouteLines]="showRouteLines()"
+      cameraStorageKey="dispatch-dashboard-map"
+      [cameraWarehouseId]="warehouseId()"
       [resizable]="true"
     />
+    @if (mapGpsMessage(); as message) {
+      <p class="map-gps-status" role="status">{{ message }}</p>
+    }
     <details class="map-layer-menu">
       <summary aria-label="選擇地圖顯示項目" title="地圖顯示項目">
         <mat-icon aria-hidden="true">layers</mat-icon>
@@ -41,7 +46,7 @@
           司機位置
         </mat-slide-toggle>
         <mat-slide-toggle [checked]="showRouteLines()" (change)="toggleRouteLines($event.checked)">
-          司機路線
+          配送／回倉路線
         </mat-slide-toggle>
       </div>
     </details>
@@ -56,28 +61,27 @@
         [style.--day-swipe-offset.px]="daySwipeOffset()"
         role="group"
         tabindex="0"
-        aria-label="選擇配送日期；向左拖曳切換下一天，向右拖曳切換前一天"
+        aria-label="點選卡片切換配送日期，向左拖曳看下一天，向右拖曳看前一天"
         (pointerdown)="startDaySwipe($event)"
         (pointermove)="moveDaySwipe($event)"
         (pointerup)="finishDaySwipe($event)"
         (pointercancel)="cancelDaySwipe($event)"
+        (pointerleave)="leaveDayStrip($event)"
         (keydown)="handleDayPickerKeydown($event)"
       >
         @for (day of days(); track day.date) {
+          @let status = dayStatus(day);
           <button
             type="button"
             class="dispatch-day-card"
             [class.is-selected]="day.date === dispatchDate()"
-            [class.is-unresolved]="day.status === 'UNRESOLVED'"
+            [class.is-unresolved]="status === 'UNRESOLVED'"
             [attr.aria-pressed]="day.date === dispatchDate()"
             [disabled]="busy()"
-            (click)="selectDayFromCard(day.date)"
+            (click)="selectDay(day.date)"
           >
             <span class="dispatch-day-date">{{ dayTitle(day.date) }}</span>
-            <span class="dispatch-day-status" [attr.data-status]="day.status">{{ dayStatusLabel(day) }}</span>
-            @if (day.pendingConfirmCount > 0) {
-              <span class="dispatch-day-pending">待確認 {{ day.pendingConfirmCount }}</span>
-            }
+            <span class="dispatch-day-status" [attr.data-status]="status">{{ dayStatusLabel(day, status) }}</span>
           </button>
         }
       </div>
@@ -260,6 +264,7 @@
                   Angular 更新 select 自身的綁定時，@for 產生的 option 還沒建立，
                   瀏覽器找不到對應值就會退回第一個選項。
                 -->
+                @let options = driverOptions(route);
                 <select
                   class="board-driver lane-driver-select"
                   [attr.aria-label]="'指派司機 ' + (route.plateNumber || '空白格')"
@@ -267,12 +272,19 @@
                   [disabled]="busy() || route.isMaintenance || route.hasLockedStops || published()"
                   (change)="onDriverChange(route, $event)"
                 >
-                  <option value="" [selected]="route.driverId === null">未指派司機</option>
-                  @for (option of driverOptions(route); track option.id) {
+                  <option value="" [selected]="route.driverId === null">
+                    @if (route.driverId === null && scheduleLoadState() === 'ready' && options.length === 0) {
+                      {{ dispatchDate() === todayDate ? '目前沒有已打上班卡的司機' : '當日沒有上班司機' }}
+                    } @else {
+                      未指派司機
+                    }
+                  </option>
+                  @for (option of options; track option.id) {
                     <option
                       [value]="option.id"
                       [selected]="option.id === route.driverId"
                       [disabled]="option.takenNote !== null || option.scheduleNote !== null"
+                      [hidden]="option.scheduleNote !== null"
                     >
                       {{ option.name }}@if (option.scheduleNote) {
                       · {{ option.scheduleNote }}
@@ -474,13 +486,17 @@
 
                   <div class="published-order-list">
                     @for (card of route.cards; track card.orderId) {
-                      <article class="published-order-card" [class.is-failed]="routeProgressDotClass(route, card) === 'is-failed'">
-                        <header>
-                          <strong>#{{ $index + 1 }} {{ card.orderNumber }} · {{ card.storeName }}</strong>
-                          <em>{{ boardCardStatusLabel(card) }}</em>
-                        </header>
-                        <p>{{ card.boxCount }} 箱 · 可收貨時間 {{ boardCardDeliveryWindow(card) }}</p>
-                      </article>
+                      @if (card.orderStatus !== 'COMPLETED' && boardCardStatus(card) !== 'COMPLETED') {
+                        <article class="published-order-card" [class.is-failed]="routeProgressDotClass(route, card) === 'is-failed'">
+                          <header>
+                            <strong [attr.title]="card.orderNumber + ' · ' + card.storeName">
+                              #{{ $index + 1 }} {{ card.orderNumber }} · {{ card.storeName }}
+                            </strong>
+                            <em>{{ boardCardStatusLabel(card) }}</em>
+                          </header>
+                          <p>{{ card.boxCount }} 箱 · 可收貨時間 {{ boardCardDeliveryWindow(card) }}</p>
+                        </article>
+                      }
                     }
                   </div>
                 </article>
@@ -514,31 +530,6 @@
         } @else {
         <!-- 待排單區固定在旁邊：自動排車排不進去的、還沒排的訂單都在這裡，可以拖進有車的格子 -->
         <aside class="board-lane pending-pool">
-          <!-- 待確認的單不能拖：先確認才會進下面的待排單。補送單（點交不符、無人簽收）也會出現在這裡 -->
-          @if (pendingConfirm().length > 0) {
-            <section class="pending-group" aria-labelledby="pending-confirm-title">
-              <h5 id="pending-confirm-title">待確認 <span>{{ pendingConfirm().length }}</span></h5>
-              @for (card of pendingConfirm(); track card.orderId) {
-                <article class="board-card pending-order-card">
-                  <header>
-                    <strong>{{ card.orderNumber }}</strong>
-                    <button
-                      type="button"
-                      class="pending-confirm-button"
-                      (click)="confirmPendingOrder(card)"
-                      [disabled]="confirmingOrderId() !== null"
-                    >
-                      {{ confirmingOrderId() === card.orderId ? '確認中…' : '確認' }}
-                    </button>
-                  </header>
-                  <h5>{{ card.storeName }}</h5>
-                  <p>{{ card.boxCount }} 箱 · 可收貨時間 {{ boardCardDeliveryWindow(card) }}</p>
-                  <small>{{ boardCardDescription(card) }}</small>
-                </article>
-              }
-            </section>
-          }
-
           <h4>待排單 {{ unassigned().length }} 筆</h4>
 
           <div

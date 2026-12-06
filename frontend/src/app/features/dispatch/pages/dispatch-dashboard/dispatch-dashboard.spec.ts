@@ -7,11 +7,11 @@ import { DispatchDashboard } from './dispatch-dashboard';
 import { LiveFleetMap } from '../../components/live-fleet-map/live-fleet-map';
 import { DispatchApiService } from '../../../../core/services/dispatch-api.service';
 import { DriverChatSocketService } from '../../../../core/services/driver-chat-socket.service';
-import { DispatchResultDto, DispatchBoardPushDto, RouteMetricsDto, VehicleMaintenanceSummary } from '../../../../core/services/dispatch-api.models';
+import { DispatchDayDto, DispatchDriverShiftDto, DispatchResultDto, DispatchBoardPushDto, RouteMetricsDto, VehicleMaintenanceSummary } from '../../../../core/services/dispatch-api.models';
 
 @Component({
   selector: 'app-live-fleet-map', template: '',
-  inputs: ['warehousePoint', 'storePoints', 'showPoints', 'driverPoints', 'showDriverPoints', 'routeLines', 'showRouteLines', 'resizable'],
+  inputs: ['warehousePoint', 'storePoints', 'showPoints', 'driverPoints', 'showDriverPoints', 'routeLines', 'showRouteLines', 'cameraStorageKey', 'cameraWarehouseId', 'resizable'],
 })
 class TestFleetMap {}
 
@@ -45,15 +45,18 @@ describe('DispatchDashboard 發布與撤回', () => {
       getDrivers: vi.fn(() => of([{id: 1, warehouseId: 1, account: 'TEST', name: '測試司機', isActive: true}])),
       getWarehouses: vi.fn(() => of([warehouse])), getTemplates: vi.fn(() => of([])),
       getDispatchBoard: vi.fn(() => of(board('PUBLISHED'))), getRouteMetrics: vi.fn<() => Observable<RouteMetricsDto | null>>(() => of(null)), getLiveFleet: vi.fn(() => of([])),
-      getDispatchDays: vi.fn(() => of([{date, status: 'PUBLISHED', orderCount: 1, pendingConfirmCount: 0, unassignedCount: 0, finishedCount: 0}])),
-      getScheduleMonth: vi.fn(() => of({id: 1, status: 'PUBLISHED'})),
-      getScheduleMonthShifts: vi.fn(() => of([{id: 1, driverId: 1, workDate: date, shiftType: 'WORK'}])),
+      getDispatchDays: vi.fn(() => of<DispatchDayDto[]>([{date, status: 'PUBLISHED', orderCount: 1,
+        pendingConfirmCount: 0, unassignedCount: 0, finishedCount: 0}])),
+      getDispatchShifts: vi.fn((_date: string) => of<DispatchDriverShiftDto[]>([
+        {driverId: 1, shiftType: 'WORK', clockedIn: true},
+      ])),
       publishDispatch: vi.fn(() => of([board('PUBLISHED')])), withdrawDispatch: vi.fn(() => of([board('DRAFT')])),
       reassignDispatch: vi.fn(() => of(board('DRAFT'))),
     };
   }
 
   beforeEach(() => {
+    localStorage.removeItem('dispatch-dashboard-map-preferences');
     api = createApi(); dialogClosed = new Subject<boolean>(); pushes = new Subject<DispatchBoardPushDto>();
     openDialog = vi.fn(() => ({afterClosed: () => dialogClosed.asObservable()}));
     TestBed.configureTestingModule({
@@ -71,17 +74,46 @@ describe('DispatchDashboard 發布與撤回', () => {
     fixture = TestBed.createComponent(DispatchDashboard); page = fixture.componentInstance; fixture.detectChanges();
   });
 
-  afterEach(() => { fixture.destroy(); vi.useRealTimers(); });
+  afterEach(() => {
+    fixture.destroy();
+    vi.useRealTimers();
+    localStorage.removeItem('dispatch-dashboard-map-preferences');
+  });
 
   function publishButton(): HTMLButtonElement { return fixture.nativeElement.querySelector('.publication-publish'); }
   function withdrawButton(): HTMLButtonElement { return fixture.nativeElement.querySelector('.publication-actions button:last-child'); }
   function confirm(): void { dialogClosed.next(true); dialogClosed.complete(); fixture.detectChanges(); }
+
+  function addTomorrowCard(): DispatchDayDto {
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const tomorrowDate = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(tomorrow.getDate()).padStart(2, '0')}`;
+    const day: DispatchDayDto = {date: tomorrowDate, status: 'EMPTY', orderCount: 0,
+      pendingConfirmCount: 0, unassignedCount: 0, finishedCount: 0};
+    page.days.update(days => [...days, day]);
+    fixture.detectChanges();
+    return day;
+  }
 
   it('keeps both actions visible and enables only withdrawal on the published board', () => {
     expect(publishButton().textContent).toContain('發布');
     expect(withdrawButton().textContent).toContain('撤回發布');
     expect(publishButton().disabled).toBe(true); expect(withdrawButton().disabled).toBe(false);
     expect(fixture.nativeElement.querySelector('.published-route-card')).not.toBeNull();
+  });
+
+  it('keeps failed orders visible and removes completed details while retaining route progress', () => {
+    const orderRow = () => fixture.nativeElement.querySelector('.published-order-card');
+    expect(orderRow()).not.toBeNull();
+
+    page.orders.update(orders => orders.map(order => ({...order, status: 'NO_SIGNATURE'})));
+    fixture.detectChanges();
+    expect(orderRow()?.classList.contains('is-failed')).toBe(true);
+
+    page.orders.update(orders => orders.map(order => ({...order, status: 'COMPLETED'})));
+    fixture.detectChanges();
+    expect(orderRow()).toBeNull();
+    expect(fixture.nativeElement.querySelector('.published-route-card')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('.route-progress-dot.is-complete')).not.toBeNull();
   });
 
   it('allows jumping directly to a future dispatch date', () => {
@@ -95,8 +127,75 @@ describe('DispatchDashboard 發布與撤回', () => {
     fixture.detectChanges();
 
     expect(page.dispatchDate()).toBe(futureDate);
-    expect(api.getScheduleMonth).toHaveBeenLastCalledWith(futureDate.slice(0, 7));
+    expect(api.getDispatchShifts).toHaveBeenLastCalledWith(futureDate);
     expect(api.getDispatchBoard).toHaveBeenLastCalledWith(futureDate, 1);
+  });
+
+  it('訂單審核確認後才顯示在今日調度的待排清單和日期統計', () => {
+    fixture.destroy();
+    const order = {id: 2, orderNumber: 'ORDER-TO-REVIEW', storeId: 1, warehouseId: 1, boxCount: 3, deliveryDate: date};
+    const card = {orderId: order.id, orderNumber: order.orderNumber, storeId: 1, storeName: '測試店',
+      storeCode: 'STORE', boxCount: order.boxCount, address: '', lat: 22.6, lng: 120.3};
+    const day: DispatchDayDto = {date, status: 'UNPLANNED', orderCount: 1, pendingConfirmCount: 1,
+      unassignedCount: 0, finishedCount: 0};
+    api.getOrders.mockReturnValue(of([{...order, status: 'PENDING_CONFIRM'}]));
+    api.getDispatchDays.mockReturnValue(of([day]));
+    api.getDispatchBoard.mockReturnValue(of({date, warehouse, routes: [], unassignedOrders: [], pendingConfirmOrders: [card]}));
+    fixture = TestBed.createComponent(DispatchDashboard);
+    page = fixture.componentInstance;
+    fixture.detectChanges();
+    const dashboard = fixture.nativeElement as HTMLElement;
+    const pool = dashboard.querySelector('.pending-pool')!;
+    const cardStatus = dashboard.querySelector('.dispatch-day-status')!;
+    expect(pool.textContent).toContain('待排單 0 筆');
+    expect(pool.textContent).not.toContain(order.orderNumber);
+    expect(cardStatus.textContent).toBe('沒有待排訂單');
+
+    api.getOrders.mockReturnValue(of([{...order, status: 'CONFIRMED'}]));
+    api.getDispatchDays.mockReturnValue(of([{...day, pendingConfirmCount: 0, unassignedCount: 1}]));
+    api.getDispatchBoard.mockReturnValue(of({date, warehouse, routes: [], unassignedOrders: [card], pendingConfirmOrders: []}));
+    vi.useFakeTimers();
+    pushes.next({date});
+    vi.advanceTimersByTime(600);
+    fixture.detectChanges();
+    expect(pool.textContent).toContain('待排單 1 筆');
+    expect(pool.textContent).toContain(order.orderNumber);
+    expect(cardStatus.textContent).toBe('未排 · 1 單');
+  });
+
+  it('點日期卡直接切到沒有訂單的日期，滑鼠微移時仍可點選', () => {
+    const tomorrow = addTomorrowCard();
+    const strip = fixture.nativeElement.querySelector('.dispatch-day-strip') as HTMLElement;
+    const capture = vi.fn();
+    strip.setPointerCapture = capture;
+    const card = strip.querySelectorAll('button')[1];
+    const mouse = {bubbles: true, pointerType: 'mouse', pointerId: 1, isPrimary: true};
+    card.dispatchEvent(new PointerEvent('pointerdown', {...mouse, clientX: 100}));
+    card.dispatchEvent(new PointerEvent('pointermove', {...mouse, clientX: 103}));
+    card.dispatchEvent(new PointerEvent('pointerup', {...mouse, clientX: 103}));
+    card.click();
+    fixture.detectChanges();
+
+    expect(capture).not.toHaveBeenCalled();
+    expect(card.getAttribute('aria-pressed')).toBe('true');
+    expect(api.getDispatchBoard).toHaveBeenLastCalledWith(tomorrow.date, 1);
+  });
+
+  it('可拖曳切到下一天，接著馬上點卡片切回今天', () => {
+    const tomorrow = addTomorrowCard();
+    const strip = fixture.nativeElement.querySelector('.dispatch-day-strip') as HTMLElement;
+    const capture = vi.fn();
+    strip.setPointerCapture = capture;
+    const todayCard = strip.querySelector('button')!;
+    const mouse = {bubbles: true, pointerType: 'mouse', pointerId: 1, isPrimary: true};
+    todayCard.dispatchEvent(new PointerEvent('pointerdown', {...mouse, clientX: 150}));
+    todayCard.dispatchEvent(new PointerEvent('pointermove', {...mouse, clientX: 110}));
+    strip.dispatchEvent(new PointerEvent('pointerup', {...mouse, clientX: 110}));
+
+    expect(capture).toHaveBeenCalledWith(1);
+    expect(page.dispatchDate()).toBe(tomorrow.date);
+    todayCard.click();
+    expect(page.dispatchDate()).toBe(date);
   });
 
   it('starts with mileage details folded and supports individual and all-card toggles', () => {
@@ -195,6 +294,8 @@ describe('DispatchDashboard 發布與撤回', () => {
       {id: 4, account: 'LEGACY', name: '未設定', isActive: true, workStart: '08:00', workEnd: '17:00', restDuration: 60},
       {id: 5, warehouseId: 1, account: 'INACTIVE', name: '停用', isActive: false, workStart: '08:00', workEnd: '17:00', restDuration: 60},
     ]);
+    page.shiftsByDriverId.set(new Map([1, 2, 3, 4, 5].map(driverId => [driverId,
+      {driverId, shiftType: 'WORK', clockedIn: true}])));
     const options = page.driverOptions(page.routes()[0]);
     expect(options.map(option => option.id)).toEqual([1, 2, 3, 4]);
     page.warehouseId.set(2);
@@ -218,13 +319,15 @@ describe('DispatchDashboard 發布與撤回', () => {
     expect(page.routes()[0].driverId).toBe(1);
   });
 
-  it('disables drivers on day off, leave, no shift or an unpublished schedule', () => {
+  it('keeps an assigned driver visible on the route but hides unavailable drivers from the dropdown', () => {
     withdrawButton().click(); confirm();
     const shift = page.shiftsByDriverId().get(1)!;
     for (const shiftType of ['DAY_OFF', 'LEAVE', 'UNASSIGNED'] as const) {
       page.shiftsByDriverId.set(new Map([[1, {...shift, shiftType}]])); fixture.detectChanges();
       const option = fixture.nativeElement.querySelector('.slot-grid .board-lane select option[value="1"]') as HTMLOptionElement;
       expect(option.disabled).toBe(true);
+      expect(option.hidden).toBe(true);
+      expect(option.selected).toBe(true);
     }
     page.shiftsByDriverId.set(new Map()); fixture.detectChanges();
     expect(page.driverOptions(page.routes()[0])[0].scheduleNote).toBe('當天未排班');
@@ -232,6 +335,47 @@ describe('DispatchDashboard 發布與撤回', () => {
     expect((fixture.nativeElement.querySelector('.slot-grid .board-lane select option[value="1"]') as HTMLOptionElement).disabled).toBe(true);
     page.scheduleLoadState.set('ready'); page.shiftsByDriverId.set(new Map([[1, shift]])); fixture.detectChanges();
     expect((fixture.nativeElement.querySelector('.slot-grid .board-lane select option[value="1"]') as HTMLOptionElement).disabled).toBe(false);
+  });
+
+  it('今天只列已打上班卡且有排班的司機，未來可依已發布班表預排', () => {
+    withdrawButton().click(); confirm();
+    const driver = page.drivers()[0];
+    page.drivers.set([
+      driver, {...driver, id: 2, name: '尚未打卡'}, {...driver, id: 3, name: '已請假'},
+    ]);
+    const todayShifts: DispatchDriverShiftDto[] = [
+      {driverId: 1, shiftType: 'WORK', clockedIn: true},
+      {driverId: 2, shiftType: 'WORK', clockedIn: false},
+      {driverId: 3, shiftType: 'LEAVE', clockedIn: false},
+    ];
+    page.shiftsByDriverId.set(new Map(todayShifts.map(shift => [shift.driverId, shift])));
+    fixture.detectChanges();
+    const optionIds = () => Array.from(fixture.nativeElement.querySelectorAll('.lane-driver-select option:not([hidden])') as NodeListOf<HTMLOptionElement>)
+      .map(option => option.value).filter(Boolean);
+    expect(new Set(optionIds())).toEqual(new Set(['1']));
+
+    const tomorrow = addTomorrowCard();
+    api.getDispatchShifts.mockReturnValueOnce(of(todayShifts.map(shift => ({...shift, clockedIn: null}))));
+    api.getDispatchBoard.mockReturnValueOnce(of({...board('DRAFT'), date: tomorrow.date}));
+    page.selectDay(tomorrow.date);
+    fixture.detectChanges();
+    expect(api.getDispatchShifts).toHaveBeenLastCalledWith(tomorrow.date);
+    expect(new Set(optionIds())).toEqual(new Set(['1', '2']));
+  });
+
+  it('看板停在今天時，定期同步新打卡的司機', () => {
+    fixture.destroy();
+    vi.useFakeTimers();
+    api.getDispatchShifts.mockReturnValue(of([{driverId: 1, shiftType: 'WORK', clockedIn: false}]));
+    fixture = TestBed.createComponent(DispatchDashboard);
+    page = fixture.componentInstance;
+    fixture.detectChanges();
+    const emptyLane = page.routes().find(route => route.driverId === null)!;
+    expect(page.driverOptions(emptyLane)).toEqual([]);
+
+    api.getDispatchShifts.mockReturnValue(of([{driverId: 1, shiftType: 'WORK', clockedIn: true}]));
+    vi.advanceTimersByTime(15_000);
+    expect(page.driverOptions(emptyLane).map(option => option.id)).toEqual([1]);
   });
 
   it('rejects stale or forged selection before modifying a route or calling reassign', () => {
@@ -249,7 +393,7 @@ describe('DispatchDashboard 發布與撤回', () => {
     withdrawButton().click(); confirm();
     page.warehouses.set([warehouse, {...warehouse, id: 2, warehouseCode: 'OTHER', name: '其他倉'}]);
     page.drivers.update(drivers => [...drivers, {...drivers[0], id: 2, warehouseId: 2, name: '其他倉司機'}]);
-    page.shiftsByDriverId.update(shifts => new Map([...shifts, [2, {...shifts.get(1)!, id: 2, driverId: 2}]]));
+    page.shiftsByDriverId.update(shifts => new Map([...shifts, [2, {...shifts.get(1)!, driverId: 2}]]));
     const other = board('DRAFT'); other.warehouse = {...warehouse, id: 2};
     other.routes = other.routes.map(route => ({...route, routeId: 2, driverId: 2}));
     api.getDispatchBoard.mockReturnValueOnce(of(board('DRAFT'))).mockReturnValueOnce(of(other));

@@ -107,12 +107,12 @@ class ReportIntegrationApiTest {
                 .andExpect(jsonPath("$.orders[0].items[0].loadedQuantity").isEmpty());
     }
 
-    @Test void obsoleteVersionAndInvalidatedInspectionsCannotOverrideCurrentPass() throws Exception {
+    @Test void usesTheLatestValidInspectionEvenWhenItsRouteVersionDiffers() throws Exception {
         inspection(1, false, false);
         inspection(2, false, true);
         mvc.perform(get("/api/reports/outcomes").param("date", DAY).param("warehouseId", "" + warehouse).header("Authorization", admin))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.safety.inspectedRoutes").value(1))
-                .andExpect(jsonPath("$.safety.passedRoutes").value(1)).andExpect(jsonPath("$.safety.failedRoutes").value(0));
+                .andExpect(jsonPath("$.safety.passedRoutes").value(0)).andExpect(jsonPath("$.safety.failedRoutes").value(1));
     }
 
     @Test void noRecipientReportsExpectedFifteenActualZeroAndNextDayDoesNotReuseResults() throws Exception {

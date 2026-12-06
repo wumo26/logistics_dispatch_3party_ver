@@ -19,6 +19,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -37,6 +38,8 @@ import java.util.Set;
 @Transactional(readOnly = true)
 public class DispatchBoardService {
 
+    private static final ZoneId TAIPEI = ZoneId.of("Asia/Taipei");
+
     /**
      * 看板上路線要顯示的訂單。已完成、無人簽收、配送失敗也要回：路線派出後調度員要看得到送到哪裡，
      * 只回待送的話，重新整理後送完的單就從格子裡消失了。
@@ -53,6 +56,7 @@ public class DispatchBoardService {
     private final VehiclesDAO vehiclesDAO;
     private final DriversDAO driversDAO;
     private final WarehousesDAO warehousesDAO;
+    private final DriverTasksService driverTasksService;
 
     public DispatchBoardService(
             OrdersDAO ordersDAO,
@@ -60,7 +64,8 @@ public class DispatchBoardService {
             StoresDAO storesDAO,
             VehiclesDAO vehiclesDAO,
             DriversDAO driversDAO,
-            WarehousesDAO warehousesDAO
+            WarehousesDAO warehousesDAO,
+            DriverTasksService driverTasksService
     ) {
         this.ordersDAO = ordersDAO;
         this.routesDAO = routesDAO;
@@ -68,6 +73,7 @@ public class DispatchBoardService {
         this.vehiclesDAO = vehiclesDAO;
         this.driversDAO = driversDAO;
         this.warehousesDAO = warehousesDAO;
+        this.driverTasksService = driverTasksService;
     }
 
     public DispatchResponse getBoard(LocalDate date, Long warehouseId) {
@@ -115,6 +121,7 @@ public class DispatchBoardService {
         driversDAO.findAllById(driverIds).forEach(item -> drivers.put(item.getId(), item));
 
         List<DispatchResponse.RouteResponse> routeResponses = new ArrayList<>();
+        LocalDate today = LocalDate.now(TAIPEI);
         for (RoutesEntity route : routes) {
             List<DispatchResponse.StopResponse> stops = new ArrayList<>();
             int remainingBoxes = 0;
@@ -122,7 +129,8 @@ public class DispatchBoardService {
                 stops.add(toStop(order, stores.get(order.getStoreId()), route.getStatus()));
                 remainingBoxes += order.getBoxCount();
             }
-            if (stops.isEmpty()) {
+            if (stops.isEmpty() && (!today.equals(date)
+                    || driverTasksService.findReturnWarehouseForRoute(route, today).isEmpty())) {
                 continue;
             }
 
@@ -225,7 +233,7 @@ public class DispatchBoardService {
         DispatchResponse.StopResponse stop = new DispatchResponse.StopResponse();
         stop.setSequence(order.getSequence());
         stop.setOrderId(order.getId());
-        stop.setOrderNumber(order.getOrderNumber());
+        stop.setOrderNumber(order.getDisplayOrderNumber());
         stop.setOrderStatus(order.getStatus());
         stop.setDraggable(routeStatus == RouteStatus.DRAFT
                 && order.getStatus() == OrderStatus.CONFIRMED);
@@ -263,7 +271,7 @@ public class DispatchBoardService {
         DispatchResponse.UnassignedOrderResponse response =
                 new DispatchResponse.UnassignedOrderResponse();
         response.setOrderId(order.getId());
-        response.setOrderNumber(order.getOrderNumber());
+        response.setOrderNumber(order.getDisplayOrderNumber());
         response.setBoxCount(order.getBoxCount());
         response.setStoreId(order.getStoreId());
         if (store != null) {

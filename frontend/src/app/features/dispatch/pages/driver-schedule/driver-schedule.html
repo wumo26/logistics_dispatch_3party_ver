@@ -85,15 +85,30 @@
     </header>
     <div class="leave-review-list">
       @for (batch of pendingLeaveBatches(); track batch.batchId) {
+        @let sharedTime = sharedBatchLeaveTime(batch);
         <article>
           <header>
             <div>
               <strong>{{ batch.driverName }} · {{ leaveTypeLabel(batch.leaveType) }}</strong>
-              <span>{{ batch.workDates.join('、') }}</span>
+              @if (sharedTime) {
+                <span>{{ batch.workDates.join('、') }} · {{ sharedTime === '整天' ? '各日整天' : '每日 ' + sharedTime }}</span>
+              }
             </div>
             <em>待審核</em>
           </header>
+          @if (!sharedTime) {
+            <ul class="leave-batch-dates" aria-label="各日申請時段">
+              @for (item of batch.items; track item.id) {
+                <li><time [attr.datetime]="item.workDate">{{ item.workDate }}</time><span>{{ leaveTimeLabel(item) }}</span></li>
+              } @empty {
+                <li>{{ batch.workDates.join('、') }}</li>
+              }
+            </ul>
+          }
           <p><b>司機申請原因：</b>{{ batch.requestReason }}</p>
+          @if (hasUnscheduledLeave(batch)) {
+            <p>部分日期尚未建立班次，核准後會在建立班表時帶入。</p>
+          }
           <label>
             <span>核准前可改假別（整組套用）</span>
             <select
@@ -149,7 +164,7 @@
   <section class="leave-review-panel" aria-labelledby="leave-review-title">
     <header>
       <div>
-        <p class="page-eyebrow">當日特殊事由／事後補請</p>
+        <p class="page-eyebrow">單日請假</p>
         <h3 id="leave-review-title">單筆待審申請</h3>
       </div>
       <span>{{ pendingLeaveRequests().length }} 筆</span>
@@ -175,7 +190,7 @@
             <header>
               <div>
                 <strong>{{ request.driverName }} · {{ request.workDate }}</strong>
-                <span>{{ leaveTypeLabel(request.leaveType) }} · {{ request.fullDay ? '整天' : formatTime(request.leaveStart) + ' - ' + formatTime(request.leaveEnd) }}</span>
+                <span>{{ leaveModeLabel(request) }} · {{ leaveTypeLabel(request.leaveType) }} · {{ leaveTimeLabel(request) }}</span>
               </div>
               <em>待審核</em>
             </header>
@@ -302,10 +317,19 @@
           [disabled]="!isDraft() || saving()"
         >
           <mat-icon aria-hidden="true">send</mat-icon>
-          發布班表
+          {{ isRevisionOpen() ? '重新發布' : '發布班表' }}
         </button>
+        @if (isPublished()) {
+          <button type="button" class="secondary-action" (click)="withdrawMonth()" [disabled]="saving()">
+            <mat-icon aria-hidden="true">undo</mat-icon>
+            撤回發布
+          </button>
+        }
       </div>
     </section>
+    @if (isRevisionOpen()) {
+      <p class="published-editor-note">可修訂明天起的班次。重新發布前，司機端與出勤繼續使用上一版。</p>
+    }
 
     @if (isDraft()) {
       <section class="batch-schedule" aria-labelledby="batch-schedule-title">
@@ -426,8 +450,29 @@
             <p class="page-eyebrow">月班表</p>
             <h3>{{ displayMonth() }} 全部司機</h3>
           </div>
-          <span>{{ rows().length }} 位司機</span>
+          <div class="batch-leave-actions">
+            <span>{{ rows().length }} 位司機</span>
+            @if (scheduleMonth()) {
+              <button type="button" class="secondary-action" [disabled]="saving()"
+                [attr.aria-pressed]="selectingLeaveShifts()" (click)="toggleLeaveShiftSelection()">
+                {{ selectingLeaveShifts() ? '取消多選' : '多選請假班次' }}
+              </button>
+            }
+          </div>
         </header>
+        @if (selectingLeaveShifts()) {
+          <div class="batch-leave-actions batch-leave-form editor-form">
+            <label>
+              <span>已選 {{ selectedLeaveShiftIds().length }} 個班次，請填寫原因</span>
+              <input #leaveReason type="text" maxlength="255" [value]="batchShiftLeaveReason()"
+                (input)="batchShiftLeaveReason.set(leaveReason.value)" [disabled]="saving()" />
+            </label>
+            <button type="button" class="primary-action" (click)="saveSelectedLeaveShifts()"
+              [disabled]="saving() || !selectedLeaveShiftIds().length || !batchShiftLeaveReason().trim()">
+              設為請假
+            </button>
+          </div>
+        }
 
         <div class="schedule-grid-scroll">
           <table>
@@ -465,38 +510,53 @@
                     </button>
                   </th>
                   @for (entry of row.entries; track entry.day.iso) {
+                    @let sunday = entry.day.weekdayIndex === 0;
+                    @let fixedHoliday = sunday && entry.shift?.shiftType !== 'WORK';
+                    @let rosterLeave = rosterLeaveRecordsForCell(row.driverId, entry.day.iso);
+                    @let leaveDescription = rosterLeaveDescription(rosterLeave);
                     <td
                       [class.is-weekend]="entry.day.isWeekend"
-                      [class.is-sunday]="entry.day.weekdayIndex === 0"
-                      [class.has-leave-record]="rosterLeaveRecordsForCell(row.driverId, entry.day.iso).length > 0"
-                      [attr.aria-label]="entry.day.weekdayIndex === 0 ? '週日固定公休' : null"
+                      [class.is-sunday]="fixedHoliday"
+                      [class.has-leave-record]="rosterLeave.length > 0"
+                      [attr.title]="leaveDescription || null"
+                      [attr.aria-label]="fixedHoliday ? '週日固定公休' + (leaveDescription ? '。' + leaveDescription : '') : null"
                     >
-                      @if (entry.day.weekdayIndex === 0) {
+                      @if (fixedHoliday) {
                         <span class="fixed-holiday" aria-hidden="true"><mat-icon>free_breakfast</mat-icon><span>公休</span></span>
+                      } @else if (sunday) {
+                        <span class="shift-cell is-work" [title]="leaveDescription || entry.shift?.changeReason || '上班'">
+                          <mat-icon aria-hidden="true">{{ shiftIcon('WORK') }}</mat-icon>
+                          <span>{{ shiftLabel('WORK') }}</span>
+                          @if (rosterLeave.length) {
+                            <small class="shift-cell-leave-status">{{ rosterLeaveLabel(rosterLeave) }}</small>
+                          }
+                        </span>
                       } @else if (entry.shift; as shift) {
                         <button
                           type="button"
                           class="shift-cell"
                           [class.is-selected]="isSelected(shift)"
+                          [disabled]="selectingLeaveShifts() && !canSelectLeaveShift(shift)"
+                          [attr.aria-pressed]="selectingLeaveShifts() ? isSelected(shift) : null"
                           [class.is-work]="shift.shiftType === 'WORK'"
                           [class.is-day-off]="shift.shiftType === 'DAY_OFF'"
                           [class.is-leave]="shift.shiftType === 'LEAVE'"
                           [class.is-unassigned]="shift.shiftType === 'UNASSIGNED'"
-                          [title]="shiftLabel(shift.shiftType) + (shift.changeReason ? '：' + shift.changeReason : '')"
+                          [title]="shiftLabel(shift.shiftType) + (shift.changeReason ? '：' + shift.changeReason : '') + (leaveDescription ? '。' + leaveDescription : '')"
+                          [attr.aria-label]="leaveDescription ? shiftLabel(shift.shiftType) + '。' + leaveDescription : null"
                           (click)="selectShift(shift)"
                         >
                           <mat-icon aria-hidden="true">{{ shiftIcon(shift.shiftType) }}</mat-icon>
                           <span>{{ shiftLabel(shift.shiftType) }}</span>
+                          @if (rosterLeave.length && shift.shiftType !== 'LEAVE') {
+                            <small class="shift-cell-leave-status">{{ rosterLeaveLabel(rosterLeave) }}</small>
+                          }
                         </button>
                       } @else {
                         <span class="missing-shift">--</span>
                       }
-                      @if (rosterLeaveRecordsForCell(row.driverId, entry.day.iso).length > 0) {
-                        <span
-                          class="leave-cell-marker"
-                          title="已核准預排請假"
-                          aria-hidden="true"
-                        ><mat-icon>event_busy</mat-icon></span>
+                      @if (rosterLeave.length) {
+                        <span class="leave-cell-marker" aria-hidden="true"><mat-icon>event_busy</mat-icon></span>
                       }
                     </td>
                   }
@@ -529,7 +589,7 @@
             @for (request of monthlyLeaveSummaries()[driver.driverId]?.records ?? []; track request.id) {
               <article>
                 <b>{{ request.workDate }} · {{ leaveModeLabel(request) }}</b>
-                <span>{{ request.fullDay ? '整天' : formatTime(request.leaveStart) + ' - ' + formatTime(request.leaveEnd) }}</span>
+                <span>{{ leaveTimeLabel(request) }}</span>
                 <small>{{ leaveTypeLabel(request.leaveType) }} · {{ leaveStatusLabel(request.status) }}</small>
               </article>
             } @empty {
@@ -557,15 +617,19 @@
               </p>
             }
 
+            @for (request of rosterLeaveRecordsForCell(shift.driverId, shift.workDate); track request.id) {
+              <p class="published-editor-note">已核准{{ leaveTypeLabel(request.leaveType) }} · {{ leaveTimeLabel(request) }}</p>
+            }
+
             <div class="editor-form">
               <label>
                 <span>班別</span>
                 <select
                   [value]="form.shiftType"
                   (change)="changeShiftType($event)"
-                  [disabled]="saving() || (isPublished() && !canMarkLeave())"
+                  [disabled]="saving() || (!canEditSelectedShift() && !canMarkLeave())"
                 >
-                  @if (isDraft()) {
+                  @if (canEditSelectedShift()) {
                     <option value="UNASSIGNED">未排定</option>
                     <option value="WORK">上班</option>
                     <option value="DAY_OFF">休假</option>
@@ -587,7 +651,7 @@
                       type="time"
                       [value]="form.workStart"
                       (input)="updateWorkStart($event)"
-                      [disabled]="!isDraft() || saving()"
+                      [disabled]="!canEditSelectedShift() || saving()"
                     />
                   </label>
                   <label>
@@ -596,7 +660,7 @@
                       type="time"
                       [value]="form.workEnd"
                       (input)="updateWorkEnd($event)"
-                      [disabled]="!isDraft() || saving()"
+                      [disabled]="!canEditSelectedShift() || saving()"
                     />
                   </label>
                 </div>
@@ -608,7 +672,7 @@
                     step="1"
                     [value]="form.overtimeMinutes"
                     (input)="updateOvertime($event)"
-                    [disabled]="!isDraft() || saving()"
+                    [disabled]="!canEditSelectedShift() || saving()"
                   />
                 </label>
               }
@@ -620,11 +684,11 @@
                   maxlength="255"
                   [value]="form.changeReason"
                   (input)="updateReason($event)"
-                  [disabled]="saving() || (isPublished() && !canMarkLeave()) || (!isDraft() && form.shiftType !== 'LEAVE')"
+                  [disabled]="saving() || (!canEditSelectedShift() && !(canMarkLeave() && form.shiftType === 'LEAVE'))"
                 />
               </label>
 
-              @if (form.shiftType === 'LEAVE') {
+              @if (isPublished() && form.shiftType === 'LEAVE') {
                 <button
                   type="button"
                   class="leave-action"
@@ -639,10 +703,10 @@
                   type="button"
                   class="primary-action save-action"
                   (click)="saveShift()"
-                  [disabled]="!isDraft() || saving()"
+                  [disabled]="!canEditSelectedShift() || saving()"
                 >
                   <mat-icon aria-hidden="true">save</mat-icon>
-                  儲存班次
+                  {{ isRevisionOpen() ? '儲存修訂班次' : '儲存班次' }}
                 </button>
               }
             </div>
@@ -658,7 +722,7 @@
               </div>
             </dl>
 
-            @if (shift.shiftType === 'WORK') {
+            @if (shift.shiftType === 'WORK' && !isRevisionOpen()) {
               <section class="partial-leave-editor" aria-labelledby="partial-leave-title">
                 <p class="page-eyebrow">主管排程</p>
                 <h4 id="partial-leave-title">預排部分時段假</h4>
@@ -747,7 +811,7 @@
                 <header>
                   <div>
                     <strong>{{ request.workDate }} · {{ leaveModeLabel(request) }}</strong>
-                    <span>{{ leaveTypeLabel(request.leaveType) }} · {{ request.fullDay ? '整天' : formatTime(request.leaveStart) + ' - ' + formatTime(request.leaveEnd) }}</span>
+                    <span>{{ leaveTypeLabel(request.leaveType) }} · {{ leaveTimeLabel(request) }}</span>
                   </div>
                   <em [class.is-approved]="request.status === 'APPROVED'" [class.is-rejected]="request.status === 'REJECTED'">
                     {{ leaveStatusLabel(request.status) }}

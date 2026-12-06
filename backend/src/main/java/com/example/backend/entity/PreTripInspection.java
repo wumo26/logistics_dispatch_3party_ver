@@ -5,7 +5,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 
-/** 每次提交保留一筆，綁定當次任務、人、車。撤回作廢但不刪除照片或稽核紀錄。 */
+/** 每次提交保留原任務、人員、車輛與日期，供出車檢查及稽核使用。 */
 @Entity
 @Table(name = "pre_trip_inspections", indexes = @Index(name = "idx_pre_trip_route", columnList = "routeId,id"))
 public class PreTripInspection {

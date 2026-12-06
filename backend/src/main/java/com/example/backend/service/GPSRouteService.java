@@ -19,12 +19,7 @@ public class GPSRouteService {
         double[] to = {gpsRouteDTO.getToLng(), gpsRouteDTO.getToLat()};
         OsrmRouteResponse.Route route = osrmClient.route(from, to);
 
-        double[][] coordinates = route.getGeometry().getCoordinates();
-        double[][] path = new double[coordinates.length][2];
-        for (int i = 0; i < coordinates.length; i++) {
-            path[i][0] = coordinates[i][1];
-            path[i][1] = coordinates[i][0];
-        }
+        double[][] path = route.getGeometry().toLatLngPath();
         return new GPSRouteResponse(path, route.getDistance(), route.getDuration());
     }
 

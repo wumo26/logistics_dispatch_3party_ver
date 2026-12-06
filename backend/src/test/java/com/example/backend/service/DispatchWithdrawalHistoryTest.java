@@ -46,7 +46,7 @@ class DispatchWithdrawalHistoryTest {
         StoresEntity store = new StoresEntity();
         store.setId(42L); store.setLat(22.7); store.setLng(120.4);
 
-        when(routes.findByDate(date)).thenReturn(List.of(route));
+        when(routes.findByDateForUpdate(date)).thenReturn(List.of(route));
         when(routes.findByDateAndWarehouseId(date, 1L)).thenReturn(List.of(route));
         when(routes.save(any())).thenAnswer(call -> call.getArgument(0));
         when(orders.findByRouteIdIn(List.of(10L))).thenReturn(List.of(completed, pending));

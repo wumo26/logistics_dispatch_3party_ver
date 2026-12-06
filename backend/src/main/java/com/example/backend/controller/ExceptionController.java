@@ -36,7 +36,7 @@ public class ExceptionController {
         this.noSignatureRecoveryService = noSignatureRecoveryService;
     }
 
-    /** 查看隔日 06:00 後已進入確認區、尚未結案的配送異常。 */
+    /** 查看異常中心目前待主管確認或待系統重送的配送異常。 */
     @GetMapping("/pending-confirmation")
     public List<ExceptionCaseResponse> findPendingConfirmation(
             @AuthenticationPrincipal Jwt jwt

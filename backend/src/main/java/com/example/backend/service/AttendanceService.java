@@ -3,10 +3,12 @@ package com.example.backend.service;
 import com.example.backend.constants.AttendanceStatus;
 import com.example.backend.constants.AttendancePunctualityStatus;
 import com.example.backend.constants.EmergencyLeaveStatus;
+import com.example.backend.constants.LeaveRequestStatus;
 import com.example.backend.constants.ScheduleStatus;
 import com.example.backend.constants.ShiftType;
 import com.example.backend.dao.AttendanceRecordsDAO;
 import com.example.backend.dao.DriverShiftsDAO;
+import com.example.backend.dao.DriverLeaveRequestsDAO;
 import com.example.backend.dao.DriversDAO;
 import com.example.backend.dao.EmergencyLeaveRequestsDAO;
 import com.example.backend.dao.MileageLogsDAO;
@@ -47,6 +49,8 @@ public class AttendanceService {
     private final MileageLogsDAO mileageLogsDAO;
     private final EmergencyLeaveRequestsDAO emergencyLeaveRequestsDAO;
     private final WarehouseProximityService warehouseProximityService;
+    private final DriverTasksService driverTasksService;
+    private final DriverLeaveRequestsDAO driverLeaveRequestsDAO;
 
     public AttendanceService(
             AttendanceRecordsDAO attendanceRecordsDAO,
@@ -55,7 +59,9 @@ public class AttendanceService {
             DriversDAO driversDAO,
             MileageLogsDAO mileageLogsDAO,
             EmergencyLeaveRequestsDAO emergencyLeaveRequestsDAO,
-            WarehouseProximityService warehouseProximityService
+            WarehouseProximityService warehouseProximityService,
+            DriverTasksService driverTasksService,
+            DriverLeaveRequestsDAO driverLeaveRequestsDAO
     ) {
         this.attendanceRecordsDAO = attendanceRecordsDAO;
         this.driverShiftsDAO = driverShiftsDAO;
@@ -64,6 +70,8 @@ public class AttendanceService {
         this.mileageLogsDAO = mileageLogsDAO;
         this.emergencyLeaveRequestsDAO = emergencyLeaveRequestsDAO;
         this.warehouseProximityService = warehouseProximityService;
+        this.driverTasksService = driverTasksService;
+        this.driverLeaveRequestsDAO = driverLeaveRequestsDAO;
     }
 
     public AttendanceRecordDTO clockIn(Long driverId) {
@@ -112,17 +120,23 @@ public class AttendanceService {
 
     public AttendanceRecordDTO clockOut(Long driverId) {
         LocalDateTime now = now();
-        AttendanceRecordsEntity attendance = findTodayForUpdate(driverId, now.toLocalDate());
+        LocalDate workDate = now.toLocalDate();
+        AttendanceRecordsEntity attendance = findTodayForUpdate(driverId, workDate);
         if (attendance.getStatus() == AttendanceStatus.CLOCKED_OUT) {
             throw new IllegalArgumentException("今天已經打過下班卡");
         }
 
-        var mileage = mileageLogsDAO.findForUpdate(driverId, now.toLocalDate())
-                .orElseThrow(() -> new IllegalArgumentException("今天尚未開始里程，不能打下班卡"));
-        if (mileage.getEndTime() == null) {
-            throw new IllegalArgumentException("請先按結束里程，完成收車紀錄後才能打下班卡");
+        var mileage = mileageLogsDAO.findForUpdate(driverId, workDate);
+        if (mileage.isPresent()) {
+            var log = mileage.get();
+            if (log.getEndTime() == null) {
+                throw new IllegalArgumentException("請先按「收車」，完成收車紀錄後才能打下班卡");
+            }
+            warehouseProximityService.requireWithinWarehouseRadius(driverId, log.getRouteId(), now);
+        } else {
+            driverTasksService.findClockOutRouteWithoutMileage(driverId, workDate)
+                    .ifPresent(routeId -> warehouseProximityService.requireWithinWarehouseRadius(driverId, routeId, now));
         }
-        warehouseProximityService.requireWithinWarehouseRadius(driverId, mileage.getRouteId(), now);
 
         attendance.setClockOutAt(now);
         attendance.setStatus(AttendanceStatus.CLOCKED_OUT);
@@ -130,7 +144,7 @@ public class AttendanceService {
         AttendanceRecordDTO result = toDTO(attendanceRecordsDAO.save(attendance), now);
         emergencyLeaveRequestsDAO
                 .findFirstByDriverIdAndWorkDateAndStatusOrderByRequestedAtDesc(
-                        driverId, now.toLocalDate(), EmergencyLeaveStatus.APPROVED)
+                        driverId, workDate, EmergencyLeaveStatus.APPROVED)
                 .filter(request -> request.getClockedOutAt() == null)
                 .ifPresent(request -> {
                     request.setClockedOutAt(now);
@@ -206,6 +220,7 @@ public class AttendanceService {
 
     private DriverShiftsEntity findPublishedWorkingShift(Long driverId, LocalDate workDate) {
         DriverShiftsEntity shift = driverShiftsDAO.findByDriverIdAndWorkDate(driverId, workDate)
+                .filter(existing -> !existing.isDraftOnly())
                 .orElseThrow(() -> new IllegalArgumentException("今天沒有班表，不能打上班卡"));
         ScheduleMonthsEntity month = scheduleMonthsDAO.findById(shift.getScheduleMonthId())
                 .orElseThrow(() -> new EntityNotFoundException("找不到班次所屬班表"));
@@ -411,7 +426,17 @@ public class AttendanceService {
             return;
         }
 
-        long lateSeconds = Duration.between(scheduledStart, clockInAt).getSeconds();
+        var approvedLeaves = driverLeaveRequestsDAO.findByDriverIdAndWorkDateOrderByRequestedAtAsc(
+                attendance.getDriverId(), attendance.getWorkDate()).stream()
+                .filter(request -> request.getStatus() == LeaveRequestStatus.APPROVED).toList();
+        var adjustedStart = ApprovedLeaveStart.adjust(scheduledStart, approvedLeaves);
+        if (!clockInAt.isAfter(adjustedStart.expectedStart())) {
+            attendance.setPunctualityStatus(AttendancePunctualityStatus.LEAVE_COVERED);
+            attendance.setCoveredLeaveRequestId(adjustedStart.coveringRequestId());
+            return;
+        }
+
+        long lateSeconds = Duration.between(adjustedStart.expectedStart(), clockInAt).getSeconds();
         int lateMinutes = Math.toIntExact((lateSeconds + 59) / 60);
         attendance.setLateMinutes(lateMinutes);
 

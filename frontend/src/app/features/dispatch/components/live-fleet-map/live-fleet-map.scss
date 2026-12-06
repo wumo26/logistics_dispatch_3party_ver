@@ -78,6 +78,35 @@
   background: #0b0e0f;
 }
 
+.fleet-map-focus-drivers {
+  position: absolute;
+  z-index: 2;
+  bottom: 14px;
+  left: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid rgb(203 221 214 / 92%);
+  border-radius: 6px;
+  background: rgb(250 253 251 / 92%);
+  color: #173129;
+  font: inherit;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgb(20 52 42 / 12%);
+}
+
+.fleet-map-focus-drivers mat-icon {
+  width: 18px;
+  height: 18px;
+  font-size: 18px;
+}
+
+.fleet-map-focus-drivers:focus-visible {
+  outline: 3px solid #0b7c6b;
+  outline-offset: 2px;
+}
+
 :host ::ng-deep .fleet-map-canvas .maplibregl-ctrl-top-left {
   top: 8px;
   left: 8px;

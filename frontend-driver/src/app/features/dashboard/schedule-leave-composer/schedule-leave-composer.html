@@ -27,20 +27,33 @@
         }
       </div>
     </fieldset>
-    @if (activeMode() === 'makeup') {
-      <section class="partial-leave" aria-label="補請時段">
-        <strong>補請時段</strong>
-        <p>兩欄留白代表整天；有打卡的上班日須填起訖時間。複選日期共用同一時段，時間須在各日班次內。</p>
-        <div><label>開始時間<input type="time" [disabled]="submitting()" [value]="leaveStart()" (input)="leaveStart.set($any($event.target).value)" /></label>
-          <label>結束時間<input type="time" [disabled]="submitting()" [value]="leaveEnd()" (input)="leaveEnd.set($any($event.target).value)" /></label></div>
-        @if (timeError()) { <p class="is-error" role="alert">{{ timeError() }}</p> }
-      </section>
-    }
+    <fieldset class="partial-leave" [disabled]="submitting()">
+      <legend>2. 請假時間</legend>
+      <label class="partial-option" [class.is-selected]="partialDay()">
+        <input #partialOption type="checkbox" [checked]="partialDay()" aria-describedby="calendar-leave-period-hint"
+          (change)="setPartialDay(partialOption.checked)" />
+        指定請假時段
+      </label>
+      <p id="calendar-leave-period-hint">
+        未勾選代表整天。
+        @if (activeMode() !== 'temporary') { 複選日期會使用相同時段，請填各日上班時間內的起訖時間。 }
+        @if (activeMode() === 'makeup') { 有打卡的日期須勾選時段。 }
+      </p>
+      @if (partialDay()) {
+        <div class="partial-times">
+          <label>開始時間<input #startTime type="time" required [value]="leaveStart()" (input)="leaveStart.set(startTime.value)" /></label>
+          <label>結束時間<input #endTime type="time" required [value]="leaveEnd()" (input)="leaveEnd.set(endTime.value)" /></label>
+        </div>
+      }
+      @if (timeError() && (timeRequired() || leaveStart() || leaveEnd())) {
+        <p class="is-error time-error" role="alert">{{ timeError() }}</p>
+      }
+    </fieldset>
     <section class="date-selection" aria-label="已選請假日期">
-      <strong>2. {{ activeMode() === 'temporary' ? '今天臨請' : '在上方日曆選日期' }}</strong>
+      <strong>3. {{ activeMode() === 'temporary' ? '今天臨請' : '在上方日曆選日期' }}</strong>
       <p>{{ guide() }}</p>
       @if (requestsLoading()) { <p>正在確認既有申請...</p> }
-      @if (selectionBlocked()) { <p class="is-error">此日期已有申請，不能重複送出，請等待主管回覆。</p> }
+      @if (selectionBlocked()) { <p class="is-error">此日期已有待審申請或已核准的重疊時段。</p> }
       @if (!requestsAvailable() && !requestsLoading()) { <p class="is-error">請假紀錄未載入，請重新整理後再申請。</p> }
       <div class="selected-dates">
         @for (date of selectedDates(); track date) {
@@ -51,16 +64,12 @@
           }
         }
       </div>
-      @if (activeMode() !== 'temporary') { <small>{{ selectedDates().length }} 天已選 · 可換月繼續選 · 最多 62 天</small> }
-      <small>休假、未發布班表、申請中及已核准重疊的日期不能選取。上班日有打卡也能補請部分時段。</small>
+      @if (activeMode() !== 'temporary') {
+        <small>{{ selectedDates().length }} 天已選 · 可換月繼續選 · 最多 62 天</small>
+        <small>休假日、已有待審申請，或已核准時段重疊的日期不能選取。</small>
+      }
     </section>
-    @if (activeMode() === 'temporary') {
-      <details class="partial-leave"><summary>部分時段請假（已打上班卡請填時間）</summary>
-        <div><label>開始時間<input type="time" [disabled]="submitting()" [value]="leaveStart()" (input)="leaveStart.set($any($event.target).value)" /></label>
-          <label>結束時間<input type="time" [disabled]="submitting()" [value]="leaveEnd()" (input)="leaveEnd.set($any($event.target).value)" /></label></div>
-      </details>
-    }
-    <label class="reason"><strong>3. 請假原因（必填）</strong>
+    <label class="reason"><strong>4. 請假原因（必填）</strong>
       <textarea rows="3" maxlength="500" required placeholder="請說明原因，讓主管了解並回覆申請。" [disabled]="submitting()"
         [value]="reason()" (input)="reason.set($any($event.target).value)"></textarea>
       <small>{{ reason().length }} / 500</small>

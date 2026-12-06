@@ -5,6 +5,7 @@ import com.example.backend.dao.RoutesDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.entity.MileageLogsEntity;
 import com.example.backend.entity.RoutesEntity;
+import com.example.backend.entity.VehiclesEntity;
 import com.example.backend.entity.WarehousesEntity;
 import jakarta.persistence.EntityNotFoundException;
 import org.springframework.stereotype.Service;
@@ -74,11 +75,37 @@ public class VehicleMileageSettlementService {
             mileage.setGpsDistanceStatus("INVALID_GPS_DISTANCE");
             return;
         }
-        int updated = vehiclesDAO.addCumulativeMileage(mileage.getVehicleId(), kilometers);
-        if (updated != 1) {
-            throw new EntityNotFoundException("找不到里程紀錄綁定的車輛，ID：" + mileage.getVehicleId());
+        if (mileage.getGpsStartOdometerKm() == null) {
+            int updated = vehiclesDAO.addCumulativeMileage(mileage.getVehicleId(), kilometers);
+            if (updated != 1) {
+                throw new EntityNotFoundException("找不到里程紀錄綁定的車輛，ID：" + mileage.getVehicleId());
+            }
+        } else {
+            settleAutomaticOdometer(mileage, kilometers);
         }
         mileage.setGpsDistanceKm(kilometers);
         mileage.setMileageSettledAt(settledAt);
+    }
+
+    static double cumulativeKilometers(VehiclesEntity vehicle) {
+        Double kilometers = vehicle.getCumulativeMileageKm();
+        return kilometers == null ? 0.0 : kilometers;
+    }
+
+    private void settleAutomaticOdometer(MileageLogsEntity mileage, double kilometers) {
+        VehiclesEntity vehicle = vehiclesDAO.findByIdForUpdate(mileage.getVehicleId())
+                .orElseThrow(() -> new EntityNotFoundException(
+                        "找不到里程紀錄綁定的車輛，ID：" + mileage.getVehicleId()));
+        double previousTotal = cumulativeKilometers(vehicle);
+        double newTotal = previousTotal + kilometers;
+        mileage.setGpsEndOdometerKm(mileage.getGpsStartOdometerKm() + kilometers);
+        vehicle.setCumulativeMileageKm(newTotal);
+
+        // 保養用讀數維持原有基準，累進整公里時保留之前未滿一公里的部分。
+        int previousWhole = (int) Math.floor(previousTotal);
+        int newWhole = (int) Math.floor(newTotal);
+        int previousOdometer = vehicle.getCurrentOdometerKm() == null
+                ? previousWhole : vehicle.getCurrentOdometerKm();
+        vehicle.setCurrentOdometerKm(Math.addExact(previousOdometer, newWhole - previousWhole));
     }
 }

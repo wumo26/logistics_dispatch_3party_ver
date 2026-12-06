@@ -460,7 +460,7 @@ export class ReportHistory implements OnInit, OnDestroy {
     const labels: Record<string, string> = {NO_SIGNATURE: '無人簽收回報', DRIVER_REPORT: '司機現場通報',
       SHORTAGE: '交貨差異回報', DAMAGE: '交貨差異回報', SHORTAGE_AND_DAMAGE: '交貨差異回報',
       PHONE_HANDLED: '電話處理補登', LOADING_MISMATCH: '倉庫點交不符',
-      UNSETTLED_ORDER: '未結訂單異常'};
+      UNSETTLED_ORDER: '配送未達'};
     return typeof type === 'string' ? labels[type] ?? type : '--';
   }
 
@@ -497,10 +497,9 @@ export class ReportHistory implements OnInit, OnDestroy {
             default: return row.loadingMatched || row.loadingMismatch || row.missingLoading || row.dueUnassigned;
           }
         }
-        if (!row.due) return false;
-        if (row.status === 'PENDING_CONFIRM' && metric !== 'overdue-unsettled') return false;
+        if (metric === 'overdue-unsettled') return isOverdueUnsettledOrder(row);
+        if (!row.due || row.status === 'PENDING_CONFIRM') return false;
         switch (metric) {
-          case 'overdue-unsettled': return isOverdueUnsettledOrder(row);
           case 'full': return row.full;
           case 'incomplete': return row.delivered && !row.full && !row.missingQuality;
           case 'outstanding': return !row.delivered;
@@ -541,7 +540,13 @@ export class ReportHistory implements OnInit, OnDestroy {
   }
   protected overdueResult(row: ReportOrderOutcomeDto): string | null {
     if (!isOverdueUnsettledOrder(row)) return null;
+    if (row.overdueException) return '配送未達，已自動結單';
     return row.deliveredAt ? '逾期才交付' : '到期未交付';
+  }
+
+  protected exceptionDriverLabel(driverId: unknown): string {
+    if (typeof driverId !== 'number') return this.value(driverId);
+    return this.drivers().find(driver => driver.id === driverId)?.name ?? '#' + driverId;
   }
   protected expectedDeliveryBoxes(row: ReportOrderOutcomeDto): number | null {
     return row.expectedBoxCount ?? row.orderedBoxCount;
@@ -610,13 +615,14 @@ export class ReportHistory implements OnInit, OnDestroy {
         const route = order.id == null ? undefined : routeByOrderId.get(order.id);
         return {
           date: order.deliveryDate,
+          orderId: order.id,
           orderNumber: order.orderNumber,
           sequence: order.sequence,
           storeName: storesById.get(order.storeId)?.name ?? `門市 #${order.storeId}`,
           boxes: order.boxCount,
           status: this.orderStatusLabel(order.status),
           routeId: route?.routeId,
-          driverName: route?.driverName,
+          driverName: order.assignedDriverId == null ? route?.driverName : this.exceptionDriverLabel(order.assignedDriverId),
           plateNumber: route?.plateNumber,
           warehouseName: route?.warehouseName,
         };

@@ -1,6 +1,7 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { Component, computed, inject, OnInit, signal } from '@angular/core';
-import { forkJoin } from 'rxjs';
+import { Component, computed, DestroyRef, inject, OnInit, signal } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { forkJoin, interval, Subscription } from 'rxjs';
 import { ActivatedRoute } from '@angular/router';
 import {MatIconModule} from '@angular/material/icon';
 import { DispatchApiService } from '../../../../core/services/dispatch-api.service';
@@ -11,9 +12,11 @@ import {
 import {
   OrderDto,
   OrderItemDto,
+  ProductDto,
   OrderStatus as BackendOrderStatus,
   StoreDto,
   WarehouseDto,
+  WarehouseStoreOption,
 } from '../../../../core/services/dispatch-api.models';
 
 type OrderReviewStatus =
@@ -24,8 +27,11 @@ type OrderReviewStatus =
   | '已取消'
   | '配送失敗'
   | '無人簽收';
-type FilterKey = 'all' | OrderReviewStatus;
 type OrderFormMode = 'create' | 'edit' | null;
+type StoreOptions = {
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  stores: WarehouseStoreOption[];
+};
 
 /** 匯入失敗的單筆訂單，row 是 Excel 上的列號。 */
 interface ImportFailure {
@@ -63,16 +69,10 @@ interface DeliveryOrder {
   raw: OrderDto;
 }
 
-/**
- * 今天的本地日期（YYYY-MM-DD）。不能用 `new Date().toISOString().slice(0, 10)`——
- * toISOString 是轉成 UTC 再取日期，台灣時區凌晨 00:00~07:59 會被算成前一天。
- */
 function todayLocalDate(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
 }
 
 /**
@@ -135,9 +135,11 @@ export class OrderReview implements OnInit {
   private readonly api = inject(DispatchApiService);
   private readonly importer = inject(OrderImportService);
   private readonly route = inject(ActivatedRoute, {optional: true});
+  private readonly destroyRef = inject(DestroyRef);
+  private warehouseStoreRequest?: Subscription;
+  private productListRequest?: Subscription;
 
-  readonly filters: { key: FilterKey; label: string }[] = [
-    { key: 'all', label: '全部' },
+  readonly filters: { key: OrderReviewStatus; label: string }[] = [
     { key: '待總部確認', label: '待確認' },
     { key: '待排車', label: '待排車' },
     { key: '配送中', label: '配送中' },
@@ -147,13 +149,21 @@ export class OrderReview implements OnInit {
   readonly orders = signal<DeliveryOrder[]>([]);
   readonly stores = signal<StoreDto[]>([]);
   readonly warehouses = signal<WarehouseDto[]>([]);
-  readonly activeFilter = signal<FilterKey>('all');
+  readonly activeFilter = signal<OrderReviewStatus>('待總部確認');
   readonly searchTerm = signal('');
-  readonly deliveryDateFrom = signal('');
-  readonly deliveryDateTo = signal('');
+  private readonly today = signal(todayLocalDate());
+  private readonly deliveryDates = signal({from: '', to: ''});
+  private readonly completionDates = signal({from: '', to: ''});
+  readonly isCompletionFilter = computed(() => this.activeFilter() === '已完成');
+  readonly activeDates = computed(() => this.isCompletionFilter() ? this.completionDates() : this.deliveryDates());
+  readonly displayedDates = computed(() => {
+    const dates = this.activeDates();
+    return this.isCompletionFilter() && !dates.from && !dates.to
+      ? {from: this.today(), to: this.today()}
+      : dates;
+  });
   readonly dateRangeError = computed(() => {
-    const from = this.deliveryDateFrom();
-    const to = this.deliveryDateTo();
+    const {from, to} = this.activeDates();
     return from && to && from > to ? '開始日期不能晚於結束日期，請調整日期區間。' : '';
   });
   readonly selectedOrderId = signal('');
@@ -162,6 +172,22 @@ export class OrderReview implements OnInit {
   readonly errorMessage = signal('');
   readonly activeForm = signal<OrderFormMode>(null);
   readonly orderForm = signal<OrderDto>(emptyOrder());
+  readonly products = signal<ProductDto[]>([]);
+  readonly productsById = computed(() => new Map(this.products().map(product => [product.id, product])));
+  readonly productListState = signal<'loading' | 'ready' | 'error'>('loading');
+  readonly productFormOpen = signal(false);
+  readonly productForm = signal<Omit<ProductDto, 'id'>>({code: '', name: '', unit: '件'});
+  readonly productFormError = signal('');
+  readonly savingProduct = signal(false);
+  readonly productManagerOpen = signal(false);
+  readonly productDeleteTarget = signal<ProductDto | null>(null);
+  readonly productDeleteError = signal('');
+  readonly deletingProduct = signal(false);
+  readonly warehouseStoreOptions = signal<StoreOptions>({status: 'idle', stores: []});
+  readonly activeWarehouses = computed(() => this.warehouses().filter(warehouse => warehouse.isActive));
+  readonly selectedStoreIsEligible = computed(() => this.warehouseStoreOptions().stores.some(
+    store => store.id === this.orderForm().storeId,
+  ));
   readonly editingOrderId = signal<number | null>(null);
   readonly formError = signal('');
   readonly isSaving = signal(false);
@@ -172,15 +198,16 @@ export class OrderReview implements OnInit {
   readonly filteredOrders = computed(() => {
     const filter = this.activeFilter();
     const term = this.searchTerm().trim().toLowerCase();
-    const from = this.deliveryDateFrom();
-    const to = this.deliveryDateTo();
+    const completed = this.isCompletionFilter();
+    const dates = this.displayedDates();
+    const from = dates.from || (completed ? dates.to : '');
+    const to = dates.to || (completed ? dates.from : '');
     if (this.dateRangeError()) return [];
 
     return this.orders().filter((order) => {
-      const matchesFilter = filter === 'all' || order.status === filter;
+      const matchesFilter = order.status === filter;
       const searchSource = `${order.id} ${order.store} ${order.area}`.toLowerCase();
-      // deliveryDate 是資料庫的 YYYY-MM-DD，直接比較日期，避免 UTC 轉換造成跨日。
-      const date = order.raw.deliveryDate;
+      const date = completed ? order.raw.completionDate : order.raw.deliveryDate;
       const matchesDate = (!from && !to) || !!date && (!from || date >= from) && (!to || date <= to);
       return matchesFilter && matchesDate && (!term || searchSource.includes(term));
     });
@@ -195,17 +222,16 @@ export class OrderReview implements OnInit {
     () => this.orders().filter((order) => order.status === '待總部確認').length,
   );
 
-  /** 建單時的預設倉庫：第一個啟用中的倉庫，沒有就退回第一筆 */
-  readonly defaultWarehouseId = computed(() => {
-    const warehouses = this.warehouses();
-    return warehouses.find((warehouse) => warehouse.isActive)?.id ?? warehouses[0]?.id ?? 0;
-  });
+  readonly defaultWarehouseId = computed(() => this.activeWarehouses()[0]?.id ?? this.warehouses()[0]?.id ?? 0);
 
   ngOnInit(): void {
     this.loadOrders();
+    this.loadProducts();
+    interval(60_000).pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.today.set(todayLocalDate()));
   }
 
-  setFilter(filter: FilterKey): void {
+  setFilter(filter: OrderReviewStatus): void {
+    this.today.set(todayLocalDate());
     this.activeFilter.set(filter);
     this.syncSelectedOrder();
   }
@@ -215,23 +241,26 @@ export class OrderReview implements OnInit {
     this.syncSelectedOrder();
   }
 
-  updateDeliveryDate(bound: 'from' | 'to', event: Event): void {
+  updateFilterDate(bound: 'from' | 'to', event: Event): void {
     const value = (event.target as HTMLInputElement).value;
-    if (bound === 'from') this.deliveryDateFrom.set(value);
-    else this.deliveryDateTo.set(value);
+    const dates = this.isCompletionFilter() ? this.completionDates : this.deliveryDates;
+    dates.update(current => ({...current, [bound]: value}));
     this.syncSelectedOrder();
   }
 
   showTodayOrders(): void {
     const today = todayLocalDate();
-    this.deliveryDateFrom.set(today);
-    this.deliveryDateTo.set(today);
+    this.today.set(today);
+    if (this.isCompletionFilter()) {
+      this.completionDates.set({from: '', to: ''});
+    } else {
+      this.deliveryDates.set({from: today, to: today});
+    }
     this.syncSelectedOrder();
   }
 
-  clearDeliveryDates(): void {
-    this.deliveryDateFrom.set('');
-    this.deliveryDateTo.set('');
+  clearFilterDates(): void {
+    (this.isCompletionFilter() ? this.completionDates : this.deliveryDates).set({from: '', to: ''});
     this.syncSelectedOrder();
   }
 
@@ -241,36 +270,40 @@ export class OrderReview implements OnInit {
   }
 
   openCreateOrder(): void {
-    const firstStoreId = this.stores()[0]?.id ?? 0;
-    if (!firstStoreId) {
-      this.actionMessage.set('請先透過人車資源頁新增店家，再建立配送訂單。');
-      return;
-    }
-
-    const warehouseId = this.defaultWarehouseId();
+    const warehouseId = this.activeWarehouses()[0]?.id ?? 0;
     if (!warehouseId) {
-      this.actionMessage.set('請先建立倉庫，再建立配送訂單。');
+      this.actionMessage.set('請先啟用出貨倉庫，再建立配送訂單。');
       return;
     }
 
-    this.orderForm.set(emptyOrder(firstStoreId, warehouseId));
+    this.orderForm.set(emptyOrder(0, warehouseId));
     this.editingOrderId.set(null);
     this.formError.set('');
     this.activeForm.set('create');
+    this.loadWarehouseStores();
   }
 
   openEditOrder(order: DeliveryOrder): void {
+    const warehouseId = this.activeWarehouses().some(warehouse => warehouse.id === order.raw.warehouseId)
+      ? order.raw.warehouseId : 0;
+    const catalog = this.productListState() === 'ready' ? this.productsById() : null;
     this.orderForm.set({
       ...order.raw,
-      items: (order.raw.items ?? []).map((item) => ({...item})),
+      warehouseId,
+      items: (order.raw.items ?? []).map(item => ({
+        ...item,
+        productId: item.productId && catalog && !catalog.has(item.productId) ? null : item.productId,
+      })),
     });
     this.editingOrderId.set(order.backendId);
     this.formError.set('');
     this.activeForm.set('edit');
+    this.loadWarehouseStores();
   }
 
   closeForm(): void {
     if (!this.isSaving()) {
+      this.warehouseStoreRequest?.unsubscribe();
       this.activeForm.set(null);
       this.editingOrderId.set(null);
       this.formError.set('');
@@ -288,11 +321,131 @@ export class OrderReview implements OnInit {
   updateOrderNumber(field: 'storeId' | 'boxCount' | 'warehouseId', event: Event): void {
     const value = Number((event.target as HTMLInputElement).value);
     this.orderForm.update((order) => ({ ...order, [field]: value }));
+    if (field === 'warehouseId') {
+      this.formError.set('');
+      this.loadWarehouseStores();
+    } else if (field === 'storeId') {
+      this.formError.set('');
+    }
+  }
+
+  loadWarehouseStores(): void {
+    this.warehouseStoreRequest?.unsubscribe();
+    const warehouseId = this.orderForm().warehouseId;
+    this.warehouseStoreOptions.set({status: warehouseId ? 'loading' : 'idle', stores: []});
+    if (!warehouseId) return;
+
+    this.warehouseStoreRequest = this.api.getEligibleWarehouseStores(warehouseId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: stores => {
+          this.orderForm.update(order => stores.some(store => store.id === order.storeId)
+            ? order : {...order, storeId: 0});
+          this.warehouseStoreOptions.set({status: 'ready', stores});
+        },
+        error: () => this.warehouseStoreOptions.set({status: 'error', stores: []}),
+      });
   }
 
   updateOrderStatusFromForm(event: Event): void {
     const status = (event.target as HTMLSelectElement).value as BackendOrderStatus;
     this.orderForm.update((order) => ({ ...order, status }));
+  }
+
+  protected loadProducts(): void {
+    this.productListRequest?.unsubscribe();
+    this.productListState.set('loading');
+    this.productListRequest = this.api.getProducts().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (products) => {
+        this.products.set(products);
+        this.productListState.set('ready');
+      },
+      error: () => this.productListState.set('error'),
+    });
+  }
+
+  protected openProductForm(): void {
+    this.productForm.set({code: '', name: '', unit: '件'});
+    this.productFormError.set('');
+    this.productFormOpen.set(true);
+  }
+
+  protected closeProductForm(): void {
+    if (!this.savingProduct()) this.productFormOpen.set(false);
+  }
+
+  protected openProductManager(): void {
+    this.productManagerOpen.set(true);
+    this.loadProducts();
+  }
+
+  protected closeProductManager(): void {
+    if (this.deletingProduct()) return;
+    this.cancelProductDelete();
+    this.productManagerOpen.set(false);
+  }
+
+  protected requestProductDelete(product: ProductDto): void {
+    this.productDeleteError.set('');
+    this.productDeleteTarget.set(product);
+  }
+
+  protected cancelProductDelete(): void {
+    if (this.deletingProduct()) return;
+    this.productDeleteError.set('');
+    this.productDeleteTarget.set(null);
+  }
+
+  protected confirmProductDelete(): void {
+    const product = this.productDeleteTarget();
+    if (!product || this.deletingProduct()) return;
+
+    this.productDeleteError.set('');
+    this.deletingProduct.set(true);
+    this.api.deleteProduct(product.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: () => {
+        this.products.update(products => products.filter(item => item.id !== product.id));
+        this.actionMessage.set(`已刪除商品 ${product.name}（${product.code}）。`);
+        this.deletingProduct.set(false);
+        this.cancelProductDelete();
+      },
+      error: (error: unknown) => {
+        this.productDeleteError.set(describeError(error));
+        this.deletingProduct.set(false);
+      },
+    });
+  }
+
+  protected updateProductField(field: 'code' | 'name' | 'unit', event: Event): void {
+    const value = (event.target as HTMLInputElement).value;
+    this.productForm.update(product => ({...product, [field]: value}));
+    this.productFormError.set('');
+  }
+
+  protected submitProduct(): void {
+    if (this.savingProduct()) return;
+    const form = this.productForm();
+    const product = {code: form.code.trim(), name: form.name.trim(), unit: form.unit.trim()};
+    if (!product.code || !product.name || !product.unit) {
+      this.productFormError.set('請填寫商品名稱、代碼和單位。');
+      return;
+    }
+
+    this.savingProduct.set(true);
+    this.productFormError.set('');
+    this.api.createProduct(product).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (saved) => {
+        this.savingProduct.set(false);
+        this.productFormOpen.set(false);
+        this.products.update(products => [...products, saved]);
+        this.loadProducts();
+        this.actionMessage.set(`已新增商品 ${saved.name}（${saved.code}）。`);
+      },
+      error: (error: unknown) => {
+        this.savingProduct.set(false);
+        this.productFormError.set(describeError(error));
+      },
+    });
   }
 
   addOrderItem(): void {
@@ -311,16 +464,24 @@ export class OrderReview implements OnInit {
     }));
   }
 
-  updateOrderItemText(
-    index: number,
-    field: 'productCode' | 'itemName' | 'unit' | 'notes',
-    event: Event,
-  ): void {
+  protected selectOrderItemProduct(index: number, event: Event): void {
+    const product = this.productsById().get(Number((event.target as HTMLSelectElement).value));
+    if (!product) return;
+    this.orderForm.update(order => ({
+      ...order,
+      items: (order.items ?? []).map((item, itemIndex) => itemIndex === index ? {
+        ...item, productId: product.id, productCode: product.code, itemName: product.name, unit: product.unit,
+      } : item),
+    }));
+    this.formError.set('');
+  }
+
+  protected updateOrderItemNotes(index: number, event: Event): void {
     const value = (event.target as HTMLInputElement).value;
     this.orderForm.update((order) => ({
       ...order,
       items: (order.items ?? []).map((item, itemIndex) =>
-        itemIndex === index ? {...item, [field]: value} : item,
+        itemIndex === index ? {...item, notes: value} : item,
       ),
     }));
     this.formError.set('');
@@ -346,13 +507,12 @@ export class OrderReview implements OnInit {
       return;
     }
 
-    if (!Number.isInteger(order.storeId) || order.storeId <= 0) {
-      this.formError.set('請選擇有效店家。');
-      return;
-    }
-
     if (!Number.isInteger(order.warehouseId) || order.warehouseId <= 0) {
       this.formError.set('請選擇出貨倉庫。');
+      return;
+    }
+    if (!this.selectedStoreIsEligible()) {
+      this.formError.set('請選擇此倉庫可配送的門市。');
       return;
     }
 
@@ -370,10 +530,11 @@ export class OrderReview implements OnInit {
       sequence: index + 1,
     }));
     const invalidItem = items.find((item) =>
-      !item.itemName || !item.unit || !Number.isInteger(item.expectedQuantity) || item.expectedQuantity < 1,
+      (!item.productId && !(editingId !== null && item.id))
+        || !item.itemName || !item.unit || !Number.isInteger(item.expectedQuantity) || item.expectedQuantity < 1,
     );
     if (invalidItem) {
-      this.formError.set('每一項商品都要填名稱、單位，以及至少 1 的數量。');
+      this.formError.set('請為每筆明細選擇商品，並輸入至少 1 的整數數量。');
       return;
     }
 
@@ -454,7 +615,7 @@ export class OrderReview implements OnInit {
     }
 
     // 兩個 modal 不疊在一起；這是匯入唯一會碰到既有狀態的地方。
-    this.activeForm.set(null);
+    this.closeForm();
     this.importState.set({ stage: 'parsing', fileName: file.name });
 
     try {
@@ -557,10 +718,16 @@ export class OrderReview implements OnInit {
         this.stores.set(stores);
         this.warehouses.set(warehouses);
         this.orders.set(orders.flatMap((order) => this.toDeliveryOrder(order, stores)));
-        this.syncSelectedOrder();
-        const requestedOrder = this.route?.snapshot.queryParamMap.get('order');
-        if (requestedOrder && this.orders().some((order) => order.id === requestedOrder)) {
-          this.selectedOrderId.set(requestedOrder);
+        const requestedOrderId = this.route?.snapshot.queryParamMap.get('order');
+        const requestedOrder = this.orders().find((order) => order.id === requestedOrderId);
+        if (requestedOrder) {
+          this.activeFilter.set(requestedOrder.status);
+          if (requestedOrder.status === '已完成' && requestedOrder.raw.completionDate) {
+            this.completionDates.set({from: requestedOrder.raw.completionDate, to: requestedOrder.raw.completionDate});
+          }
+          this.selectedOrderId.set(requestedOrder.id);
+        } else {
+          this.syncSelectedOrder();
         }
         this.loading.set(false);
       },

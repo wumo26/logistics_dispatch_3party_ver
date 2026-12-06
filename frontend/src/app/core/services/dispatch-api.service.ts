@@ -7,6 +7,7 @@ import {
   AdminUserCreateRequest,
   AdminUserDto,
   DispatchDayDto,
+  DispatchDriverShiftDto,
   DispatchResultDto,
   DriverAccountApplicationDto,
   DriverDto,
@@ -28,6 +29,7 @@ import {
   LeaveRequest,
   LeaveType,
   OrderDto,
+  ProductDto,
   ReassignRequest,
   ReportCollectionDto,
   ReportQuery,
@@ -44,6 +46,7 @@ import {
   VehicleMaintenanceRecord,
   VehicleMaintenanceRules,
   WarehouseDto,
+  WarehouseStoreOption,
   OptimizeSlotsRequest,
   PlannedPartialLeaveRequestDto,
 } from './dispatch-api.models';
@@ -55,6 +58,18 @@ const API_ROOT = '/api';
 })
 export class DispatchApiService {
   private readonly http = inject(HttpClient);
+
+  getProducts(): Observable<ProductDto[]> {
+    return this.http.get<ProductDto[]>(`${API_ROOT}/products`);
+  }
+
+  createProduct(product: Omit<ProductDto, 'id'>): Observable<ProductDto> {
+    return this.http.post<ProductDto>(`${API_ROOT}/products`, product);
+  }
+
+  deleteProduct(id: number): Observable<void> {
+    return this.http.delete<void>(`${API_ROOT}/products/${id}`);
+  }
 
   getDrivers(): Observable<DriverDto[]> {
     return this.http.get<DriverDto[]>(`${API_ROOT}/drivers`);
@@ -95,6 +110,10 @@ export class DispatchApiService {
     return this.http.get<DriverShiftDto[]>(
       `${API_ROOT}/driver-schedules/months/${scheduleMonthId}/shifts`,
     );
+  }
+
+  getDispatchShifts(date: string): Observable<DispatchDriverShiftDto[]> {
+    return this.http.get<DispatchDriverShiftDto[]>(`${API_ROOT}/driver-schedules/dispatch-shifts`, {params: {date}});
   }
 
   updateDriverShift(
@@ -259,6 +278,10 @@ export class DispatchApiService {
     );
   }
 
+  withdrawScheduleMonth(scheduleMonthId: number): Observable<ScheduleMonthDto> {
+    return this.http.post<ScheduleMonthDto>(`${API_ROOT}/driver-schedules/months/${scheduleMonthId}/withdraw`, null);
+  }
+
   /** 讀取隔日 06:00 後已進入主管待確認區的配送異常。 */
   getPendingExceptionConfirmations(): Observable<ExceptionCaseDto[]> {
     return this.http.get<ExceptionCaseDto[]>(`${API_ROOT}/exceptions/pending-confirmation`);
@@ -396,6 +419,10 @@ export class DispatchApiService {
 
   getWarehouses(): Observable<WarehouseDto[]> {
     return this.http.get<WarehouseDto[]>(`${API_ROOT}/warehouses`);
+  }
+
+  getEligibleWarehouseStores(warehouseId: number): Observable<WarehouseStoreOption[]> {
+    return this.http.get<WarehouseStoreOption[]>(`${API_ROOT}/warehouses/${warehouseId}/eligible-stores`);
   }
 
   getWarehouse(id: number): Observable<WarehouseDto> {

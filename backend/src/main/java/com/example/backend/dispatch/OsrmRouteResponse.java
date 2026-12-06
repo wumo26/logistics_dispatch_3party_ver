@@ -61,6 +61,16 @@ public class OsrmRouteResponse {
             public void setCoordinates(double[][] coordinates) {
                 this.coordinates = coordinates;
             }
+
+            /** 將 OSRM GeoJSON 的經緯度轉成地圖 API 的緯經度。 */
+            public double[][] toLatLngPath() {
+                double[][] path = new double[coordinates.length][2];
+                for (int i = 0; i < coordinates.length; i++) {
+                    path[i][0] = coordinates[i][1];
+                    path[i][1] = coordinates[i][0];
+                }
+                return path;
+            }
         }
 
 

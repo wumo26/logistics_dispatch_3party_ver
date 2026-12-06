@@ -86,11 +86,11 @@ describe('DriverOperationsService', () => {
       toLng: 120.3022,
     };
 
-    service.gpsRoute(route).subscribe();
+    service.gpsRoute(4, route).subscribe();
     service.submitEmergencyLeave({ reason: '身體不適，需要返回休息。' }).subscribe();
     service.getEmergencyLeaves().subscribe();
 
-    const routeRequest = httpTesting.expectOne('/api/driver/route');
+    const routeRequest = httpTesting.expectOne('/api/driver/route?routeId=4');
     expect(routeRequest.request.method).toBe('POST');
     expect(routeRequest.request.body).toEqual(route);
     routeRequest.flush({
@@ -113,6 +113,19 @@ describe('DriverOperationsService', () => {
     );
     expect(leavesRequest.request.method).toBe('GET');
     leavesRequest.flush([]);
+  });
+
+  it('requests a warehouse return route using only the driver position', () => {
+    const position = {lat: 22.6273, lng: 120.3014};
+    const route = {path: [[22.6273, 120.3014], [22.6401, 120.3022]], distance: 1500, duration: 240};
+    const receive = vi.fn();
+    service.returnRoute(position).subscribe(receive);
+
+    const request = httpTesting.expectOne('/api/driver/return-route');
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual(position);
+    request.flush(route);
+    expect(receive).toHaveBeenCalledWith(route);
   });
 
   it('uses the general leave request, unread, read, and history contracts', () => {
@@ -173,8 +186,10 @@ describe('DriverOperationsService', () => {
       orderId: 42,
       notes: '現場無人',
     }).subscribe();
-    service.startMileage({ odometer: 18_400 }).subscribe();
-    service.endMileage({ odometer: 18_438 }).subscribe();
+    const mileageLogs: unknown[] = [];
+    service.getTodayMileage().subscribe((mileage) => mileageLogs.push(mileage));
+    service.startMileage().subscribe();
+    service.endMileage().subscribe();
     service.recalculateMileage().subscribe();
     service.reportException({orderId: 41, description: '外箱破損，已拍照存證。'}).subscribe();
     service.uploadDeliveryPhoto(new File(['proof'], 'proof.jpg', {type: 'image/jpeg'})).subscribe();
@@ -203,13 +218,15 @@ describe('DriverOperationsService', () => {
     });
     noSignature.flush({});
 
-    for (const [path, odometer] of [
-      ['/api/driver/mileage/start', 18_400],
-      ['/api/driver/mileage/end', 18_438],
-    ] as const) {
+    const today = httpTesting.expectOne('/api/driver/mileage/today');
+    expect(today.request.method).toBe('GET');
+    today.flush(null, {status: 204, statusText: 'No Content'});
+    expect(mileageLogs).toEqual([null]);
+
+    for (const path of ['/api/driver/mileage/start', '/api/driver/mileage/end']) {
       const request = httpTesting.expectOne(path);
       expect(request.request.method).toBe('POST');
-      expect(request.request.body).toEqual({ odometer });
+      expect(request.request.body).toEqual({});
       request.flush({});
     }
 

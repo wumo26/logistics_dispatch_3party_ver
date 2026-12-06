@@ -27,7 +27,6 @@ import {
   LoadingRequest,
   LoadingResponse,
   MileageLogResponse,
-  MileageRequest,
   NoSignatureRequest,
   PhotoUploadResponse,
   PreTripInspectionRequest,
@@ -56,6 +55,10 @@ export class DriverOperationsService {
 
   uploadGps(position: GpsPingRequest): Observable<void> {
     return this.http.post<void>('/api/driver/gps', position);
+  }
+
+  getSimulatedGps(): Observable<GpsPingRequest | null> {
+    return this.http.get<GpsPingRequest | null>('/api/driver/gps/simulated');
   }
 
   getProfile(): Observable<DriverProfileDto> {
@@ -184,20 +187,28 @@ export class DriverOperationsService {
     return this.http.post<DeliveryRecordResponse>('/api/driver/exception', request);
   }
 
-  startMileage(request: MileageRequest): Observable<MileageLogResponse> {
-    return this.http.post<MileageLogResponse>('/api/driver/mileage/start', request);
+  getTodayMileage(): Observable<MileageLogResponse | null> {
+    return this.http.get<MileageLogResponse | null>('/api/driver/mileage/today');
   }
 
-  endMileage(request: MileageRequest): Observable<MileageLogResponse> {
-    return this.http.post<MileageLogResponse>('/api/driver/mileage/end', request);
+  startMileage(): Observable<MileageLogResponse> {
+    return this.http.post<MileageLogResponse>('/api/driver/mileage/start', {});
+  }
+
+  endMileage(): Observable<MileageLogResponse> {
+    return this.http.post<MileageLogResponse>('/api/driver/mileage/end', {});
   }
 
   recalculateMileage(): Observable<MileageLogResponse> {
     return this.http.post<MileageLogResponse>('/api/driver/mileage/recalculate', {});
   }
 
-  gpsRoute(request: GpsRouteRequest): Observable<GpsRouteResponse> {
-    return this.http.post<GpsRouteResponse>('/api/driver/route', request);
+  gpsRoute(routeId: number, request: GpsRouteRequest): Observable<GpsRouteResponse> {
+    return this.http.post<GpsRouteResponse>('/api/driver/route', request, {params: {routeId}});
+  }
+
+  returnRoute(position: GpsPingRequest): Observable<GpsRouteResponse> {
+    return this.http.post<GpsRouteResponse>('/api/driver/return-route', position);
   }
 
   // ── 司機聊天室 ─────────────────────────────────────────

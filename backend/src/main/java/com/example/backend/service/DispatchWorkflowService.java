@@ -32,7 +32,6 @@ public class DispatchWorkflowService {
     private final DispatchSlotService dispatchSlotService;
     private final DispatchDayService dispatchDayService;
     private final DispatchVehicleMaintenanceGuard maintenanceGuard;
-    private final PreTripInspectionService preTripInspectionService;
 
     public DispatchWorkflowService(
             DispatchService dispatchService,
@@ -42,8 +41,7 @@ public class DispatchWorkflowService {
             RoutePlanMetricsService routePlanMetricsService,
             DispatchSlotService dispatchSlotService,
             DispatchDayService dispatchDayService,
-            DispatchVehicleMaintenanceGuard maintenanceGuard,
-            PreTripInspectionService preTripInspectionService
+            DispatchVehicleMaintenanceGuard maintenanceGuard
     ) {
         this.dispatchService = dispatchService;
         this.dispatchBoardService = dispatchBoardService;
@@ -53,7 +51,6 @@ public class DispatchWorkflowService {
         this.dispatchSlotService = dispatchSlotService;
         this.dispatchDayService = dispatchDayService;
         this.maintenanceGuard = maintenanceGuard;
-        this.preTripInspectionService = preTripInspectionService;
     }
 
     @Transactional(readOnly = true)
@@ -144,7 +141,6 @@ public class DispatchWorkflowService {
 
     @Transactional
     public List<DispatchResponse> withdraw(LocalDate date) {
-        preTripInspectionService.prepareWithdraw(date);
         dispatchService.withdraw(date);
         return dispatchBoardService.getBoards(date);
     }

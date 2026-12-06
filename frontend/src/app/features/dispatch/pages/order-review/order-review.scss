@@ -68,10 +68,13 @@
 .intro-actions {
   display: flex;
   align-items: end;
+  flex-wrap: wrap;
   gap: 16px;
 }
 
 .create-order-button,
+.create-product-button,
+.manage-product-button,
 .template-order-button,
 .import-order-button {
   display: inline-flex;
@@ -80,6 +83,8 @@
 }
 
 .create-order-button mat-icon,
+.create-product-button mat-icon,
+.manage-product-button mat-icon,
 .template-order-button mat-icon,
 .import-order-button mat-icon,
 .icon-action mat-icon,
@@ -595,6 +600,55 @@
   width: min(100%, 420px);
 }
 
+.product-modal {
+  width: min(100%, 460px);
+}
+
+.product-manager {
+  width: min(100%, 540px);
+}
+
+.product-manager-state,
+.product-delete-confirmation {
+  padding-top: 16px;
+  color: var(--muted);
+}
+
+.product-delete-confirmation h4 {
+  margin: 0;
+  color: var(--text);
+}
+
+.product-manager-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.product-manager-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.product-manager-list li > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.product-manager-list small {
+  color: var(--muted);
+}
+
+.product-manager-list button {
+  flex-shrink: 0;
+}
+
 .modal-header {
   display: flex;
   align-items: start;
@@ -709,6 +763,18 @@
 .order-item-list label > span {
   color: var(--subtle);
   font-size: 0.625rem;
+}
+
+.order-item-list input[readonly] {
+  color: var(--muted);
+}
+
+.product-catalog-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--muted);
 }
 
 .item-remove-button {

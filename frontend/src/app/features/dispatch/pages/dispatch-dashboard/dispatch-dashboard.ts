@@ -1,4 +1,5 @@
 import {
+  DOCUMENT,
   DecimalPipe,
 }
   from '@angular/common';
@@ -13,7 +14,7 @@ import {
 import {HttpErrorResponse} from '@angular/common/http';
 import {Component, computed, DestroyRef, effect, inject, OnInit, signal, TemplateRef, viewChild} from '@angular/core';
 import {takeUntilDestroyed, toObservable, toSignal} from '@angular/core/rxjs-interop';
-import {catchError, debounceTime, forkJoin, map, of, switchMap, timer} from 'rxjs';
+import {catchError, debounceTime, distinctUntilChanged, exhaustMap, forkJoin, map, of, switchMap, timeout, timer} from 'rxjs';
 import {LiveFleetMap, MapPoint, RouteLine} from '../../components/live-fleet-map/live-fleet-map';
 import {VehicleMaintenancePanel} from '../../components/vehicle-maintenance-panel/vehicle-maintenance-panel';
 import {VehicleMaintenanceNotice} from '../../components/vehicle-maintenance-notice/vehicle-maintenance-notice';
@@ -22,9 +23,9 @@ import {DispatchHeaderService} from '../../../../core/services/dispatch-header.s
 import {DriverChatSocketService} from '../../../../core/services/driver-chat-socket.service';
 import {
   DispatchDayDto,
+  DispatchDriverShiftDto,
   DispatchResultDto,
   DriverDto,
-  DriverShiftDto,
   DriverTakenDto,
   GpsPingDto,
   OrderDto,
@@ -46,6 +47,23 @@ import {MatSlideToggleModule} from '@angular/material/slide-toggle' ;
 import {MatIconModule} from '@angular/material/icon';
 import {MatButtonModule} from '@angular/material/button';
 import {MatDialog, MatDialogModule} from '@angular/material/dialog';
+
+const LIVE_GPS_REFRESH_MS = 1_000;
+const LIVE_GPS_TIMEOUT_MS = 5_000;
+const LIVE_ROUTE_REFRESH_MS = 30_000;
+const MAP_PREFERENCES_KEY = 'dispatch-dashboard-map-preferences';
+
+interface MapPreferences {
+  warehouseId: number;
+  showStores: boolean;
+  showDrivers: boolean;
+  showRoutes: boolean;
+}
+
+interface FleetRead {
+  pings: GpsPingDto[];
+  status: 'idle' | 'ready' | 'failed';
+}
 
 /** 後端錯誤統一是 { message }，取得到就用它的文字，否則給個能辨識的替代。 */
 function describeError(error: unknown): string {
@@ -151,7 +169,7 @@ interface DriverOption {
   name: string;
   /** 不是 null 就代表當天已排在別處，選單要 disabled 並顯示這句原因 */
   takenNote: string | null;
-  /** 班表上不能出車的原因（休假、請假…）。仍然可以選，選了車道會標紅框，派出時才擋 */
+  /** 已指派的司機若暫時無法選擇，保留原值及原因。 */
   scheduleNote: string | null;
 }
 
@@ -204,10 +222,6 @@ const DELIVERY_PROBLEM: readonly OrderStatus[] = ['FAILED', 'NO_SIGNATURE'];
 export class DispatchDashboard implements OnInit {
   readonly routes = signal<BoardRoute[]>([]);
   readonly unassigned = signal<BoardCard[]>([]);
-  /** 還沒確認的單（PENDING_CONFIRM）：不能拖，要先按確認才會進待排單 */
-  readonly pendingConfirm = signal<BoardCard[]>([]);
-  /** 正在確認的那張單，按鈕顯示「確認中…」並擋住連點 */
-  readonly confirmingOrderId = signal<number | null>(null);
   /** 看板上方的日期列：今天起到最後一天有單的日期，加上之前還沒結案的日子（後端 /dispatch/days） */
   readonly days = signal<DispatchDayDto[]>([]);
   /** 日期列跟著手指或滑鼠微移，放開時由 CSS 回彈，讓切日有明確的方向感。 */
@@ -215,7 +229,7 @@ export class DispatchDashboard implements OnInit {
   readonly isDaySwipeDragging = signal(false);
   /** 當天已被其他倉庫排走的司機。後端還沒回這個欄位時是空陣列 */
   readonly driversTakenElsewhere = signal<DriverTakenDto[]>([]);
-  private readonly routeMetricsByRouteId = signal<ReadonlyMap<number, RouteMetricsDto>>(new Map());
+  private readonly routeMetricsByRouteId = signal<ReadonlyMap<number, RouteMetricsDto | null>>(new Map());
   private metricsRequestVersion = 0;
   /** 改派送出中，此時鎖住看板避免兩個請求互相覆蓋 */
   readonly saving = signal(false);
@@ -231,6 +245,8 @@ export class DispatchDashboard implements OnInit {
   private readonly socket = inject(DriverChatSocketService);
   private readonly destroyRef = inject(DestroyRef);
   private readonly dialog = inject(MatDialog);
+  private readonly document = inject(DOCUMENT);
+  private readonly mapPreferences = this.readMapPreferences();
   // 按「＋」清空看板前的確認視窗，寫在 dispatch-dashboard.html 最下面的 <ng-template #clearBoardDialog>
   private readonly clearBoardDialog = viewChild.required<TemplateRef<unknown>>('clearBoardDialog');
   // 在編組分頁按「儲存編組」前的確認視窗，同樣寫在 html 最下面
@@ -240,10 +256,10 @@ export class DispatchDashboard implements OnInit {
   readonly orders = signal<OrderDto[]>([]);
   readonly stores = signal<StoreDto[]>([]);
   readonly drivers = signal<DriverDto[]>([]);
-  /** 排車不看是否已打卡，而是看今天已發布班表中的 WORK 班次。 */
+  /** 今天依出勤狀態與已發布班表篩選司機。 */
   readonly scheduleLoadState = signal<'loading' | 'ready' | 'unavailable'>('loading');
   readonly scheduleMessage = signal('正在同步當日班表...');
-  readonly shiftsByDriverId = signal<ReadonlyMap<number, DriverShiftDto>>(new Map());
+  readonly shiftsByDriverId = signal<ReadonlyMap<number, DispatchDriverShiftDto>>(new Map());
   readonly vehicles = signal<VehicleDto[]>([]);
   readonly warehouses = signal<WarehouseDto[]>([]);
   readonly loading = signal(true);
@@ -299,9 +315,9 @@ export class DispatchDashboard implements OnInit {
   private daysReadVersion = 0;
   private boardReadVersion = 0;
   private ordersReadVersion = 0;
+  private scheduleReadVersion = 0;
   private pendingServerRefresh = false;
-  private daySwipe: {pointerId: number; startX: number; lastX: number} | null = null;
-  private suppressDayCardClickUntil = 0;
+  private daySwipe: {pointerId: number; startX: number} | null = null;
 
   /** 發布是整天跨倉的動作；任何倉庫看到同一天已發布，就切成唯讀看板。 */
   readonly published = computed(() => {
@@ -351,12 +367,12 @@ export class DispatchDashboard implements OnInit {
 
   // ── 地圖圖層 ──────────────────────────────────────────
 
-  /** 地圖上的配送點開關。預設開著，否則進頁面看不到任何點，會以為地圖壞了 */
-  readonly showMapPoints = signal(true);
+  readonly showMapPoints = signal(this.mapPreferences.showStores);
 
   /** mat-slide-toggle 的 change 事件帶的是 MatSlideToggleChange，不是 DOM Event，直接收 checked */
   toggleMapPoints(checked: boolean): void {
     this.showMapPoints.set(checked);
+    this.saveMapPreferences();
   }
 
   /**
@@ -421,147 +437,176 @@ export class DispatchDashboard implements OnInit {
     return points;
   });
 
-  /** 司機路線圖層開關。預設關閉，一次全開線會疊在一起看不出誰是誰 */
-  readonly showRouteLines = signal(false);
+  readonly showRouteLines = signal(this.mapPreferences.showRoutes);
 
   toggleRouteLines(checked: boolean): void {
     this.showRouteLines.set(checked);
+    this.saveMapPreferences();
   }
 
-  /**
-   * 各司機的配送路線：倉庫出發，依派車順序直線連到各門市。
-   *
-   * 順序取 cards 的陣列順序，不取 sequence 欄位 —— 拖曳改的是陣列
-   * （moveItemInArray / transferArrayItem），sequence 要等 reassign 回來才更新，
-   * 照 sequence 畫會跟看板上看到的順序對不上。
-   *
-   * 只畫已指派司機的車道：這層就是「司機的路線」，沒司機就沒有主體可畫。
-   */
+  /** 已有即時 GPS 的司機到下一站或回倉的道路。 */
   readonly routeLines = computed<RouteLine[]>(() => {
-    const warehouse = this.mapWarehouse();
-    if (!warehouse) {
-      return [];
-    }
-
-    const storeById = new Map(
-      this.stores()
-        .filter((store) => store.id != null)
-        .map((store) => [store.id!, store]),
-    );
-    const nameById = new Map(
-      this.drivers()
-        .filter((driver) => driver.id != null)
-        .map((driver) => [driver.id!, driver.name]),
-    );
-
-    const lines: RouteLine[] = [];
-    for (const route of this.routes()) {
-      if (route.routeStatus !== 'PUBLISHED' || route.driverId === null || route.cards.length === 0) {
-        continue;
-      }
-
-      const points: [number, number][] = [[warehouse.lat, warehouse.lng]];
-      for (const card of route.cards) {
-        const store = storeById.get(card.storeId);
-        // 沒座標的門市跳過，理由同 mapStores：0 或 undefined 會把線拉到幾內亞灣
-        if (!store?.lat || !store?.lng) {
-          continue;
+    if (!this.showRouteLines()) return [];
+    return this.liveRouteTargets().flatMap(({route, stop}) => {
+      const metrics = this.mapRouteMetrics(route.routeId);
+      const driverName = this.drivers().find(driver => driver.id === route.driverId)?.name ?? `司機 #${route.driverId}`;
+      if (stop) {
+        const path = metrics?.nextStopPath;
+        if (metrics?.nextOrderId !== stop.orderId || metrics.nextStoreId !== stop.storeId || !path || path.length < 2) {
+          return [];
         }
-        points.push([store.lat, store.lng]);
+        return [{id: route.routeId, label: `${driverName} · 預計下一站 ${stop.storeName}`, points: path}];
       }
-
-      lines.push({
-        id: route.routeId,
-        label: `${nameById.get(route.driverId) ?? `司機 #${route.driverId}`} · ${route.plateNumber}`,
-        points,
-      });
-    }
-
-    return lines;
+      const warehouseName = this.returnWarehouseName(metrics);
+      const path = metrics?.returnToWarehousePath;
+      return warehouseName && path && path.length >= 2
+        ? [{id: route.routeId, label: `${driverName} · 返回 ${warehouseName}`, points: path}]
+        : [];
+    });
   });
 
-  /**
-   * 司機位置圖層開關。預設關閉 ——
-   * 跟門市不同，這個一開就是持續輪詢的背景請求，不該預設一直跑。
-   */
-  readonly showDriverPoints = signal(false);
+  readonly showDriverPoints = signal(this.mapPreferences.showDrivers);
 
   toggleDriverPoints(checked: boolean): void {
     this.showDriverPoints.set(checked);
+    this.saveMapPreferences();
   }
 
   /**
-   * 輪詢 /api/fleet/live。用 switchMap 接開關：關掉的瞬間換成 of([])，
-   * 舊的 timer 訂閱被自動取消，不必自己管 clearInterval。
-   *
-   * catchError 刻意放在「每次請求」這層而不是整條 pipe 外層 —— 放外層的話，
-   * 一次 401 或後端重啟就會讓整條 stream complete，之後永遠不會再重試。
+   * 需要顯示定位時每秒讀取最新資料；慢請求完成前跳過下一次輪詢。
    */
   /** 派出後的卡片要顯示每台車的定位，所以不只開圖層時要抓 */
   private readonly needLivePings = computed(() =>
-    this.showDriverPoints() || this.published() || this.routes().some((route) => route.hasLockedStops),
+    this.showDriverPoints() || this.showRouteLines() || this.published() || this.routes().some((route) => route.hasLockedStops),
   );
 
-  private readonly livePings = toSignal(
+  private readonly fleetRead = toSignal(
     toObservable(this.needLivePings).pipe(
       switchMap((on) =>
         on
-          ? timer(0, 30_000).pipe(
-              switchMap(() => this.api.getLiveFleet().pipe(catchError(() => of<GpsPingDto[]>([])))),
+          ? timer(0, LIVE_GPS_REFRESH_MS).pipe(
+              exhaustMap(() => this.api.getLiveFleet().pipe(
+                timeout(LIVE_GPS_TIMEOUT_MS),
+                map((pings): FleetRead => ({pings, status: 'ready'})),
+                catchError(() => of<FleetRead>({pings: [], status: 'failed'})),
+              )),
             )
-          : of<GpsPingDto[]>([]),
+          : of<FleetRead>({pings: [], status: 'idle'}),
       ),
     ),
-    {initialValue: [] as GpsPingDto[]},
+    {initialValue: {pings: [], status: 'idle'} as FleetRead},
   );
+  private readonly livePings = computed(() => this.fleetRead().pings);
 
-  /**
-   * 地圖上的司機點。GPS 回報只有 driverId，姓名要拿 drivers() 補回來。
-   *
-   * 地圖空白（沒有任何點）是正常狀態，不是壞掉 —— 後端只回工作中且
-   * GPS 未過期（預設 10 分鐘內）的司機，司機端每 5 分鐘才傳一次，
-   * 只要漏傳一次就會從清單消失。detail 附上分鐘數，讓調度員自己判斷新鮮度。
-   */
-  readonly mapDrivers = computed<MapPoint[]>(() => {
-    const nameById = new Map(
-      this.drivers()
-        .filter((driver) => driver.id != null)
-        .map((driver) => [driver.id!, driver.name]),
-    );
+  readonly mapGpsMessage = computed(() => {
+    if (!this.showDriverPoints() && !this.showRouteLines()) return null;
+    const {status, pings} = this.fleetRead();
+    if (status === 'failed') return '暫時無法取得司機定位，正在重試。';
+    if (status === 'ready' && pings.length === 0) return '目前沒有有效的司機定位，有新回報時會自動更新。';
+    return null;
+  });
 
-    const trackedCargo = new Map<number, {route: BoardRoute; stop: BoardCard}>();
+  private readonly trackedRouteByDriver = computed(() => {
+    const trackedRoutes = new Map<number, {route: BoardRoute; stop: BoardCard | undefined}>();
+    const board = this.dispatchResult();
+    if (this.dispatchDate() !== this.todayDate || board?.date !== this.todayDate
+      || board.warehouse.id !== this.warehouseId()) return trackedRoutes;
     for (const route of this.routes()) {
-      if (route.driverId === null) continue;
+      if (route.driverId === null || route.routeId <= 0) continue;
       const stop = route.cards.find((card) => {
         const status = card.orderStatus ?? this.boardCardStatus(card);
         return status === 'LOADED' || status === 'IN_DELIVERY'
           || (status === 'CONFIRMED' && route.routeStatus === 'PUBLISHED' && !route.isMaintenance);
       });
-      if (stop) trackedCargo.set(route.driverId, {route, stop});
+      trackedRoutes.set(route.driverId, {route, stop});
     }
-    const metricsByRoute = this.routeMetricsByRouteId();
+    return trackedRoutes;
+  });
 
-    return this.livePings()
-      .filter((ping) => trackedCargo.has(ping.driverId))
-      .map((ping) => {
-        const {route, stop} = trackedCargo.get(ping.driverId)!;
-        const metrics = metricsByRoute.get(route.routeId);
-        const details = [
-          `訂單 ${stop.orderNumber}`,
+  private readonly liveRouteTargets = computed(() => {
+    const showRoutes = this.showRouteLines();
+    const showDrivers = this.showDriverPoints();
+    if (!showRoutes && !showDrivers) return [];
+    const trackedRoutes = this.trackedRouteByDriver();
+    return this.livePings().flatMap(ping => {
+      const target = trackedRoutes.get(ping.driverId);
+      return target && (showRoutes || !target.stop) ? [target] : [];
+    });
+  });
+
+  /** 定期更新地圖的配送或回倉路徑和狀態。 */
+  private readonly liveRouteMetrics = toSignal(
+    toObservable(this.liveRouteTargets).pipe(
+      map(targets => targets.map(({route, stop}) => ({routeId: route.routeId, orderId: stop?.orderId}))),
+      distinctUntilChanged((left, right) => left.length === right.length &&
+        left.every(({routeId, orderId}, index) => routeId === right[index].routeId && orderId === right[index].orderId)),
+      switchMap(targets => targets.length === 0
+        ? of(new Map<number, RouteMetricsDto | null>())
+        : timer(0, LIVE_ROUTE_REFRESH_MS).pipe(
+          exhaustMap(() => this.fetchRouteMetrics(targets.map(target => target.routeId))),
+        ),
+      ),
+    ),
+    {initialValue: new Map<number, RouteMetricsDto | null>()},
+  );
+
+  private mapRouteMetrics(routeId: number): RouteMetricsDto | null | undefined {
+    const liveMetrics = this.liveRouteMetrics();
+    return liveMetrics.has(routeId) ? liveMetrics.get(routeId) : this.routeMetricsByRouteId().get(routeId);
+  }
+
+  private returnWarehouseName(metrics: RouteMetricsDto | null | undefined): string | undefined {
+    return metrics?.returnWarehouseId === this.warehouseId() ? metrics.returnWarehouseName ?? undefined : undefined;
+  }
+
+  /** 工作中的有效 GPS 都會顯示，可附上配送或回倉資訊。 */
+  readonly mapDrivers = computed<MapPoint[]>(() => {
+    const nameById = new Map(this.drivers().map(driver => [driver.id, driver.name]));
+    const trackedRoutes = this.trackedRouteByDriver();
+
+    return this.livePings().map((ping) => {
+      const lastReport = `${minutesAgo(ping.timestamp)} 分鐘前回報`;
+      const point = {
+        id: ping.driverId,
+        label: nameById.get(ping.driverId) ?? `司機 #${ping.driverId}`,
+        lat: ping.lat,
+        lng: ping.lng,
+        detail: lastReport,
+      };
+      const target = trackedRoutes.get(ping.driverId);
+      if (!target) return point;
+
+      const {route, stop} = target;
+      const metrics = this.mapRouteMetrics(route.routeId);
+      if (!stop) {
+        const warehouseName = this.returnWarehouseName(metrics);
+        if (!warehouseName) return point;
+        const returnDetail = `返回 ${warehouseName}`;
+        return {
+          ...point,
+          detail: returnDetail,
+          details: [
+            returnDetail,
+            `預估抵達 ${this.formatEstimatedArrival(metrics?.estimatedReturnAt)}`,
+            `預估里程 ${this.formatKm(metrics?.remainingKm)}`,
+            lastReport,
+          ],
+        };
+      }
+      const orderDetail = `訂單 ${stop.orderNumber}`;
+      return {
+        ...point,
+        detail: orderDetail,
+        details: [
+          orderDetail,
+          `預計下一站 ${stop.storeName}`,
           `預估抵達 ${this.formatEstimatedArrival(metrics?.estimatedNextArrivalAt)}`,
           `預估里程 ${this.formatKm(metrics?.remainingKm)}`,
           `預估油耗 ${this.formatFuel(metrics?.gpsEstimatedFuelLiters)}`,
-          `${stop.storeName} · ${minutesAgo(ping.timestamp)} 分鐘前回報`,
-        ];
-        return {
-          id: ping.driverId,
-          label: nameById.get(ping.driverId) ?? `司機 #${ping.driverId}`,
-          detail: details[0],
-          details,
-          lat: ping.lat,
-          lng: ping.lng,
-        };
-      });
+          lastReport,
+        ],
+      };
+    });
   });
 
   ngOnInit(): void {
@@ -584,6 +629,10 @@ export class DispatchDashboard implements OnInit {
     timer(15_000, 15_000)
       .pipe(
         switchMap(() => {
+          if (this.dispatchDate() === todayLocalDate() && this.warehouseId() && !this.busy()
+            && this.scheduleLoadState() !== 'loading') {
+            this.loadScheduleEligibility(true);
+          }
           const version = this.ordersReadVersion;
           return this.api.getOrders().pipe(
             map((orders) => ({orders, version})),
@@ -605,6 +654,7 @@ export class DispatchDashboard implements OnInit {
     }
     this.invalidateBoardReads();
     this.warehouseId.set(Number((event.target as HTMLSelectElement).value));
+    this.saveMapPreferences();
     this.boardNotices.set([]);
     this.mileageDetailsOverrides.set(new Map());
     this.reloadBoard();
@@ -635,40 +685,32 @@ export class DispatchDashboard implements OnInit {
     this.reloadBoard();
   }
 
-  /** 日期卡仍可直接點；拖曳完成後那一次 click 不應覆蓋手勢切換的目標日期。 */
-  selectDayFromCard(date: string): void {
-    if (performance.now() < this.suppressDayCardClickUntil) {
-      return;
-    }
-    this.selectDay(date);
-  }
-
-  /** 開始拖曳日期列。只接主要指標，避免雙指或右鍵誤切日期。 */
+  /** 記錄按下位置，讓日期卡先保有原本的點擊事件。 */
   startDaySwipe(event: PointerEvent): void {
     if (this.busy() || !event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) {
       return;
     }
 
-    const strip = event.currentTarget as HTMLElement;
-    strip.setPointerCapture(event.pointerId);
-    this.daySwipe = {pointerId: event.pointerId, startX: event.clientX, lastX: event.clientX};
-    this.daySwipeOffset.set(0);
-    this.isDaySwipeDragging.set(true);
+    this.daySwipe = {pointerId: event.pointerId, startX: event.clientX};
   }
 
-  /** 跟住拖曳但限制位移，短距離移動也要有明顯回饋。 */
+  /** 超過拖曳門檻才讓日期列接管指標。 */
   moveDaySwipe(event: PointerEvent): void {
     const swipe = this.daySwipe;
     if (!swipe || swipe.pointerId !== event.pointerId) {
       return;
     }
 
-    swipe.lastX = event.clientX;
     const distance = event.clientX - swipe.startX;
-    this.daySwipeOffset.set(Math.max(-96, Math.min(96, distance * 0.8)));
-    if (Math.abs(distance) > 2) {
-      event.preventDefault();
+    if (!this.isDaySwipeDragging()) {
+      if (Math.abs(distance) < 8) {
+        return;
+      }
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+      this.isDaySwipeDragging.set(true);
     }
+    this.daySwipeOffset.set(Math.max(-96, Math.min(96, distance * 0.8)));
+    event.preventDefault();
   }
 
   finishDaySwipe(event: PointerEvent): void {
@@ -677,6 +719,12 @@ export class DispatchDashboard implements OnInit {
 
   cancelDaySwipe(event: PointerEvent): void {
     this.completeDaySwipe(event, false);
+  }
+
+  leaveDayStrip(event: PointerEvent): void {
+    if (!this.isDaySwipeDragging()) {
+      this.cancelDaySwipe(event);
+    }
   }
 
   /** 鍵盤方向和手勢一致：左邊是往下一天，右邊是往前一天。 */
@@ -697,22 +745,17 @@ export class DispatchDashboard implements OnInit {
       return;
     }
 
-    const strip = event.currentTarget as HTMLElement;
-    if (strip.hasPointerCapture(event.pointerId)) {
-      strip.releasePointerCapture(event.pointerId);
-    }
-
-    const distance = swipe.lastX - swipe.startX;
+    const wasDragging = this.isDaySwipeDragging();
+    const distance = event.clientX - swipe.startX;
     this.daySwipe = null;
     this.isDaySwipeDragging.set(false);
     this.daySwipeOffset.set(0);
 
-    if (!shouldSelectDay || Math.abs(distance) < 28) {
+    if (!shouldSelectDay || !wasDragging || Math.abs(distance) < 28) {
       return;
     }
 
     event.preventDefault();
-    this.suppressDayCardClickUntil = performance.now() + 350;
     // 每次手勢只跨相鄰一天，避免拉長一點就跳過中間日期卡。
     this.selectRelativeDay(distance < 0 ? 1 : -1);
   }
@@ -832,24 +875,31 @@ export class DispatchDashboard implements OnInit {
     return ({[-1]: '昨天', 0: '今天', 1: '明天', 2: '後天'} as Record<number, string>)[diff] ?? '';
   }
 
-  /** 日期列一格的狀態文字：狀態加上最需要知道的那個數字 */
-  dayStatusLabel(day: DispatchDayDto): string {
-    const unfinished = day.orderCount - day.finishedCount;
-    switch (day.status) {
+  protected dayStatus(day: DispatchDayDto): DispatchDayDto['status'] {
+    const confirmedCount = day.orderCount - day.pendingConfirmCount;
+    if (confirmedCount === 0) return 'EMPTY';
+    if (confirmedCount === day.finishedCount) return 'CLOSED';
+    return day.status;
+  }
+
+  /** 日期列的訂單統計從確認後才開始計入。 */
+  protected dayStatusLabel(day: DispatchDayDto, status: DispatchDayDto['status']): string {
+    const confirmedCount = day.orderCount - day.pendingConfirmCount;
+    switch (status) {
       case 'EMPTY':
-        return '沒有訂單';
+        return day.pendingConfirmCount > 0 ? '沒有待排訂單' : '沒有訂單';
       case 'UNPLANNED':
-        return `未排 · ${day.orderCount} 單`;
+        return `未排 · ${confirmedCount} 單`;
       case 'DRAFT':
         return day.unassignedCount > 0 ? `草稿 · ${day.unassignedCount} 待排` : '草稿 · 已排完';
       case 'PUBLISHED':
         return day.unassignedCount > 0 ? `已發布 · +${day.unassignedCount} 待排` : '已發布';
       case 'IN_PROGRESS':
-        return `配送中 · ${day.finishedCount}/${day.orderCount}`;
+        return `配送中 · ${day.finishedCount}/${confirmedCount}`;
       case 'CLOSED':
         return '已結束';
       case 'UNRESOLVED':
-        return `未結案 · ${unfinished} 單`;
+        return `未結案 · ${confirmedCount - day.finishedCount} 單`;
     }
   }
 
@@ -857,27 +907,6 @@ export class DispatchDashboard implements OnInit {
   dispatchDateLabel(): string {
     const relative = this.relativeDayLabel(this.dispatchDate());
     return relative ? `${relative} ${this.dispatchDate()}` : this.dispatchDate();
-  }
-
-  // ── 待確認的單 ────────────────────────────────────────
-
-  /** 在看板上直接確認：確認後這張單會從待確認移到待排單，就能拖或自動排車 */
-  confirmPendingOrder(card: BoardCard): void {
-    if (this.published() || this.busy() || this.confirmingOrderId() !== null) {
-      return;
-    }
-    this.confirmingOrderId.set(card.orderId);
-    this.boardError.set('');
-    this.api.confirmOrder(card.orderId).subscribe({
-      next: () => {
-        this.confirmingOrderId.set(null);
-        this.refreshOrdersAndBoard();
-      },
-      error: (error: unknown) => {
-        this.boardError.set(`確認 ${card.orderNumber} 失敗：${describeError(error)}`);
-        this.confirmingOrderId.set(null);
-      },
-    });
   }
 
   // ── 已派出：即時狀態 ──────────────────────────────────
@@ -980,9 +1009,6 @@ export class DispatchDashboard implements OnInit {
       }
     }
 
-    for (const card of this.pendingConfirm()) {
-      items.push({key: `confirm-${card.orderId}`, title: `${card.orderNumber} 待確認`, detail: card.storeName, kind: 'pending'});
-    }
     for (const card of this.unassigned()) {
       items.push({key: `pool-${card.orderId}`, title: `${card.orderNumber} 尚未排入車`, detail: card.storeName, kind: 'pending'});
     }
@@ -1006,16 +1032,18 @@ export class DispatchDashboard implements OnInit {
         this.drivers.set(drivers);
         this.vehicles.set(vehicles);
         this.warehouses.set(warehouses);
-        this.warehouseName.set(
-          warehouses.find((warehouse) => warehouse.isActive)?.name ?? '高雄配送區',
-        );
         this.updatedAt.set(this.formatCurrentTime());
         this.loading.set(false);
 
-        // 預設倉庫要等清單回來才能決定，不能寫死 id。
-        // 決定好之後才讀看板，否則會拿 warehouseId=0 去打 API。
-        const defaultWarehouseId =
-          warehouses.find((warehouse) => warehouse.isActive)?.id ?? warehouses[0]?.id ?? 0;
+        const activeWarehouses = warehouses.filter(warehouse => warehouse.isActive);
+        const todayWarehouseIds = new Set(orders
+          .filter(order => order.deliveryDate === this.todayDate)
+          .map(order => order.warehouseId));
+        const defaultWarehouse = activeWarehouses.find(warehouse => warehouse.id === this.mapPreferences.warehouseId)
+          ?? activeWarehouses.find(warehouse => warehouse.id != null && todayWarehouseIds.has(warehouse.id))
+          ?? activeWarehouses[0] ?? warehouses[0];
+        const defaultWarehouseId = defaultWarehouse?.id ?? 0;
+        this.warehouseName.set(defaultWarehouse?.name ?? '高雄配送區');
         this.warehouseId.set(defaultWarehouseId);
         this.loadDays();
         if (defaultWarehouseId) {
@@ -1028,6 +1056,37 @@ export class DispatchDashboard implements OnInit {
         this.loading.set(false);
       },
     });
+  }
+
+  private readMapPreferences(): MapPreferences {
+    const defaults = {warehouseId: 0, showStores: true, showDrivers: true, showRoutes: true};
+    try {
+      const saved = this.document.defaultView?.localStorage.getItem(MAP_PREFERENCES_KEY);
+      if (!saved) return defaults;
+      const parsed = JSON.parse(saved) as Partial<MapPreferences> | null;
+      return {
+        warehouseId: typeof parsed?.warehouseId === 'number' && Number.isSafeInteger(parsed.warehouseId)
+          ? parsed.warehouseId : defaults.warehouseId,
+        showStores: typeof parsed?.showStores === 'boolean' ? parsed.showStores : defaults.showStores,
+        showDrivers: typeof parsed?.showDrivers === 'boolean' ? parsed.showDrivers : defaults.showDrivers,
+        showRoutes: typeof parsed?.showRoutes === 'boolean' ? parsed.showRoutes : defaults.showRoutes,
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  private saveMapPreferences(): void {
+    try {
+      this.document.defaultView?.localStorage.setItem(MAP_PREFERENCES_KEY, JSON.stringify({
+        warehouseId: this.warehouseId(),
+        showStores: this.showMapPoints(),
+        showDrivers: this.showDriverPoints(),
+        showRoutes: this.showRouteLines(),
+      } satisfies MapPreferences));
+    } catch {
+      // 瀏覽器禁止儲存時，圖層仍可在目前頁面使用。
+    }
   }
 
   /** 背景同步回來的訂單：只換訂單（卡片狀態靠它），不動看板，避免干擾調度員正在拖曳的排車草稿 */
@@ -1369,8 +1428,7 @@ export class DispatchDashboard implements OnInit {
    * 佔用有兩種來源：同一個倉的其他車道（看板上看得到），以及當天其他倉
    * （看板看不到，要靠後端的 driversTakenElsewhere 補）。
    *
-   * 司機可依訂單跨倉出車，因此列出全部在職司機；同一天被其他倉使用時仍會停用。
-   * 班表有問題的司機保留原因，發布時由後端再次檢查。
+   * 司機可跨倉出車。新指派只列當天有上班的司機，今天另外確認已打上班卡。
    */
   driverOptions(route: BoardRoute): DriverOption[] {
     const takenHere = new Map<number, string>();
@@ -1397,8 +1455,11 @@ export class DispatchDashboard implements OnInit {
           driver.id === route.driverId
             ? null
             : (takenHere.get(driver.id) ?? takenElsewhere.get(driver.id) ?? null),
-        scheduleNote: this.driverScheduleNote(driver.id),
-      }));
+        scheduleNote: this.driverScheduleNote(driver.id) ?? (
+          this.shiftsByDriverId().get(driver.id)?.clockedIn === false ? '目前未上班' : null
+        ),
+      }))
+      .filter((option) => option.id === route.driverId || option.scheduleNote === null);
   }
 
   /**
@@ -2061,60 +2122,33 @@ export class DispatchDashboard implements OnInit {
     return vehicle ? vehicle.plateNumber : `車輛 #${vehicleId}`;
   }
 
-  /** 讀取當月已發布班表，將選定日期的班次建立成司機 id 索引。 */
-  private loadScheduleEligibility(): void {
+  /** 讀取該日已發布班表，今天的結果包含上班打卡。 */
+  private loadScheduleEligibility(background = false): void {
     const targetDate = this.dispatchDate();
-    this.scheduleLoadState.set('loading');
-    this.scheduleMessage.set('正在同步當日班表...');
-    this.shiftsByDriverId.set(new Map());
-
-    this.api.getScheduleMonth(targetDate.slice(0, 7)).subscribe({
-      next: (month) => {
-        if (targetDate !== this.dispatchDate()) {
-          return;
-        }
-
-        if (month.status !== 'PUBLISHED') {
-          this.scheduleLoadState.set('unavailable');
-          this.scheduleMessage.set('當月班表尚未發布，暫時不能指派司機。');
-          return;
-        }
-
-        this.api.getScheduleMonthShifts(month.id).subscribe({
-          next: (shifts) => {
-            if (targetDate !== this.dispatchDate()) {
-              return;
-            }
-
-            this.shiftsByDriverId.set(
-              new Map(
-                shifts
-                  .filter((shift) => shift.workDate === targetDate)
-                  .map((shift) => [shift.driverId, shift]),
-              ),
-            );
-            this.scheduleLoadState.set('ready');
-            this.scheduleMessage.set('');
-          },
-          error: (error: unknown) => this.markScheduleUnavailable(targetDate, error),
-        });
-      },
-      error: (error: unknown) => this.markScheduleUnavailable(targetDate, error),
-    });
-  }
-
-  private markScheduleUnavailable(targetDate: string, error: unknown): void {
-    if (targetDate !== this.dispatchDate()) {
-      return;
+    const version = ++this.scheduleReadVersion;
+    if (!background) {
+      this.scheduleLoadState.set('loading');
+      this.scheduleMessage.set('正在同步當日班表...');
+      this.shiftsByDriverId.set(new Map());
     }
 
-    const isMissing = error instanceof HttpErrorResponse && error.status === 404;
-    this.scheduleLoadState.set('unavailable');
-    this.scheduleMessage.set(
-      isMissing
-        ? '找不到當月班表，暫時不能指派司機。'
-        : `無法讀取當日班表，暫時不能指派司機（${describeError(error)}）。`,
-    );
+    this.api.getDispatchShifts(targetDate).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (shifts) => {
+        if (version !== this.scheduleReadVersion) {
+          return;
+        }
+        this.shiftsByDriverId.set(new Map(shifts.map((shift) => [shift.driverId, shift])));
+        this.scheduleLoadState.set('ready');
+        this.scheduleMessage.set('');
+      },
+      error: (error: unknown) => {
+        if (version !== this.scheduleReadVersion || (background && this.scheduleLoadState() === 'ready')) {
+          return;
+        }
+        this.scheduleLoadState.set('unavailable');
+        this.scheduleMessage.set(`暫時不能指派司機（${describeError(error)}）。`);
+      },
+    });
   }
 
   private driverScheduleNote(driverId: number): string | null {
@@ -2295,7 +2329,6 @@ export class DispatchDashboard implements OnInit {
         .map((order) => [order.orderId, order]),
     );
     this.unassigned.set([...unassignedByOrderId.values()].map(toBoardCard));
-    this.pendingConfirm.set((result.pendingConfirmOrders ?? []).map(toBoardCard));
     this.driversTakenElsewhere.set(result.driversTakenElsewhere ?? []);
     this.loadRouteMetrics(this.routes());
     // 排車、改派、發布都會改到這天的狀態；推播斷線時日期列也不會停在舊的
@@ -2315,19 +2348,20 @@ export class DispatchDashboard implements OnInit {
       return;
     }
 
-    forkJoin(routeIds.map((routeId) => this.api.getRouteMetrics(routeId).pipe(catchError(() => of(null)))))
+    this.fetchRouteMetrics(routeIds)
       .pipe(takeUntilDestroyed(this.destroyRef)).subscribe(
       (metrics) => {
-        if (requestVersion !== this.metricsRequestVersion) return;
-        const next = new Map<number, RouteMetricsDto>();
-        metrics.forEach((metric) => {
-          if (metric) {
-            next.set(metric.routeId, metric);
-          }
-        });
-        this.routeMetricsByRouteId.set(next);
+          if (requestVersion === this.metricsRequestVersion) this.routeMetricsByRouteId.set(metrics);
       },
     );
+  }
+
+  private fetchRouteMetrics(routeIds: readonly number[]) {
+    return forkJoin(routeIds.map(routeId => this.api.getRouteMetrics(routeId).pipe(
+      timeout(15_000),
+      map(metric => [routeId, metric?.routeId === routeId ? metric : null] as const),
+      catchError(() => of([routeId, null] as const)),
+    ))).pipe(map(metrics => new Map(metrics)));
   }
 
   private refreshDispatchResources(): void {

@@ -4,14 +4,24 @@ import {
   ElementRef,
   OnDestroy,
   ViewChild,
-  signal, input, effect,
+  computed, effect, inject, input, signal,
 } from '@angular/core';
+import {DOCUMENT} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
 import type * as maplibregl from 'maplibre-gl';
 
 const OPEN_FREE_MAP_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
 const FLEET_ROUTE_SOURCE_ID = 'dispatch-fleet-routes';
 const FLEET_ROUTE_LAYER_ID = 'dispatch-fleet-route-lines';
+const MAX_MAP_ZOOM = 19;
+const WAREHOUSE_FOCUS_ZOOM = 13;
+
+interface StoredMapCamera {
+  lng: number;
+  lat: number;
+  zoom: number;
+  bearing: number;
+}
 
 /** 地圖上的一個點。倉庫與門市共用同一個型別，差別只在畫出來的樣式 */
 export interface MapPoint {
@@ -24,11 +34,17 @@ export interface MapPoint {
   lng: number;
 }
 
-/** 一位司機當天的配送路線，倉庫出發依派車順序連到各門市 */
+/** 一位司機到預計下一站或回倉的道路路線。 */
 export interface RouteLine {
   id: number;                   // routeId，同時決定配色
   label: string;                // tooltip：司機名
   points: [number, number][];   // [緯度, 經度]
+}
+
+interface RenderedPoint {
+  marker: maplibregl.Marker;
+  popup: maplibregl.Popup;
+  content: string;
 }
 
 /**
@@ -44,9 +60,14 @@ const ROUTE_LINE_COLORS = ['#7aa2f7', '#f7768e', '#bb9af7', '#e0af68', '#2ac3de'
   styleUrl: './live-fleet-map.scss',
 })
 export class LiveFleetMap implements AfterViewInit, OnDestroy {
+  private readonly document = inject(DOCUMENT);
   @ViewChild('mapCanvas') private readonly mapCanvas?: ElementRef<HTMLDivElement>;
   /** 今天這一倉的倉庫位置，還沒載到時為 null */
   readonly warehousePoint = input<MapPoint | null>(null);
+  protected readonly mapTitle = computed(() => {
+    const warehouse = this.warehousePoint();
+    return warehouse ? `${warehouse.label}配送地圖` : '配送區域地圖';
+  });
   /**
    * 今天要配送的門市。兩個 input 都給預設值是必要的 ——
    * fleet-monitor 用同一支元件但不傳資料，改成 input.required() 那頁會直接壞掉。
@@ -54,22 +75,30 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
   readonly storePoints = input<MapPoint[]>([]);
   /** 圖層開關。關掉只是不畫，資料仍在，重開不必重新取得 */
   readonly showPoints = input(true);
-  /** 司機即時位置，由 dashboard 輪詢 /api/fleet/live 後 join 姓名產生 */
+  /** 司機即時位置。 */
   readonly driverPoints = input<MapPoint[]>([]);
   /** 司機圖層開關，跟 showPoints 分開：門市是靜態資料，司機位置背後是持續輪詢 */
   readonly showDriverPoints = input(false);
-  /** 司機的配送路線，由 dashboard 依看板車道算出 */
+  /** 從最新定位到下一間待配送門市的路線。 */
   readonly routeLines = input<RouteLine[]>([]);
   /** 路線圖層開關 */
   readonly showRouteLines = input(false);
+  /** 今日調度可依選定倉庫記住地圖中心、縮放和方向。 */
+  readonly cameraStorageKey = input<string | null>(null);
+  readonly cameraWarehouseId = input(0);
   readonly resizable = input(false);
+  private readonly cameraScope = computed(() => {
+    const key = this.cameraStorageKey();
+    const warehouseId = this.cameraWarehouseId();
+    return key && warehouseId > 0 ? `${key}:camera:${warehouseId}` : null;
+  });
   protected readonly mapHeight = signal(430);
   protected readonly isResizingMap = signal(false);
   private maplibre: typeof import('maplibre-gl') | null = null;
   private map?: maplibregl.Map;
   private resizeObserver?: ResizeObserver;
-  private pointMarkers: maplibregl.Marker[] = [];
-  private pointPopups: maplibregl.Popup[] = [];
+  private pointMarkers: RenderedPoint[] = [];
+  private readonly driverMarkers = new Map<number, RenderedPoint>();
   private routeHoverPopup?: maplibregl.Popup;
   /**
    * 地圖是否已建立。用 signal 而不是判斷 this.map，是因為 effect 會早於
@@ -79,21 +108,62 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
   private readonly mapReady = signal(false);
   /** 已自動框過範圍的倉庫 id，0 代表還沒框過。換倉庫才重框，理由見 fitOnce */
   private fittedWarehouseId = 0;
+  private fittedDriverWarehouseId: number | null = null;
+  private activeCameraScope: string | null = null;
+  private preferredCamera = false;
+  private focusNewWarehouse = false;
+  private destroyed = false;
   private resizeStart: {pointerY: number; height: number} | null = null;
 
   constructor() {
     effect(() => {
+      const scope = this.cameraScope();
+      const warehouse = this.warehousePoint();
+      if (!this.mapReady() || !scope) return;
+      this.restoreCamera(scope);
+      if (!warehouse || warehouse.id !== this.cameraWarehouseId()) return;
+
+      if (this.focusNewWarehouse) {
+        this.focusNewWarehouse = false;
+        this.fittedWarehouseId = warehouse.id;
+        this.map?.jumpTo({
+          center: [warehouse.lng, warehouse.lat], zoom: WAREHOUSE_FOCUS_ZOOM, bearing: 0,
+        }, {rememberFleetCamera: true});
+      } else if (!this.preferredCamera) {
+        this.fitOnce(warehouse, []);
+      }
+    });
+
+    effect(() => {
       const warehouse = this.warehousePoint();
       const stores = this.storePoints();
       const visible = this.showPoints();
-      const driverPoints = this.driverPoints();
-      const driversVisible = this.showDriverPoints();
       if (!this.mapReady()) return;
-      this.drawPoints(warehouse, stores, visible, driverPoints, driversVisible);
+      this.drawPoints(warehouse, stores, visible);
     });
 
-    // 路線分開一個 effect：它只依賴 routeLines/showRouteLines，
-    // 跟點畫在一起的話，司機位置每 30 秒一輪詢就會連帶重畫所有線。
+    effect(() => {
+      if (!this.mapReady()) return;
+      this.drawDriverPoints(this.showDriverPoints() ? this.driverPoints() : []);
+    });
+
+    effect(() => {
+      if (!this.mapReady() || this.cameraStorageKey()) return;
+      if (!this.showDriverPoints()) {
+        this.fittedDriverWarehouseId = null;
+        return;
+      }
+      const warehouse = this.warehousePoint();
+      const warehouseId = warehouse?.id ?? 0;
+      const drivers = this.driverPoints();
+      if (drivers.length === 0 || this.fittedDriverWarehouseId === warehouseId) return;
+
+      const stops = this.showPoints() ? this.storePoints() : [];
+      const points = this.showPoints() && warehouse ? [warehouse, ...stops] : stops;
+      this.fitToPoints([...points, ...drivers]);
+      this.fittedDriverWarehouseId = warehouseId;
+    });
+
     effect(() => {
       const lines = this.routeLines();
       const linesVisible = this.showRouteLines();
@@ -114,13 +184,18 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
 
     await this.loadMapLibreStyles();
     const maplibregl = await import('maplibre-gl');
+    if (this.destroyed) return;
     maplibregl.setWorkerUrl('/maplibre/maplibre-gl-worker.mjs');
     this.maplibre = maplibregl;
+    this.activeCameraScope = this.cameraScope();
+    const savedCamera = this.readCamera(this.activeCameraScope);
+    this.preferredCamera = savedCamera !== null;
     this.map = new maplibregl.Map({
       container: canvas,
-      center: [120.3014, 22.6273],
-      zoom: 12,
-      maxZoom: 19,
+      center: savedCamera ? [savedCamera.lng, savedCamera.lat] : [120.3014, 22.6273],
+      zoom: savedCamera?.zoom ?? 12,
+      bearing: savedCamera?.bearing ?? 0,
+      maxZoom: MAX_MAP_ZOOM,
       maxPitch: 0,
       dragRotate: true,
       touchZoomRotate: true,
@@ -142,7 +217,58 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
     });
     this.resizeObserver.observe(canvas);
     requestAnimationFrame(() => this.map?.resize());
+    this.map.on('moveend', (event) => {
+      if (event.originalEvent || 'rememberFleetCamera' in event) this.rememberCamera();
+    });
     this.map.once('load', () => this.mapReady.set(true));
+  }
+
+  protected focusDrivers(): void {
+    this.fitToPoints(this.driverPoints(), true);
+  }
+
+  private restoreCamera(scope: string): void {
+    if (this.activeCameraScope === scope) return;
+    this.focusNewWarehouse = this.activeCameraScope !== null;
+    this.activeCameraScope = scope;
+    this.fittedWarehouseId = 0;
+    this.fittedDriverWarehouseId = null;
+    const camera = this.focusNewWarehouse ? null : this.readCamera(scope);
+    this.preferredCamera = camera !== null;
+    if (camera) {
+      this.map?.jumpTo({center: [camera.lng, camera.lat], zoom: camera.zoom, bearing: camera.bearing});
+    }
+  }
+
+  private readCamera(scope: string | null): StoredMapCamera | null {
+    if (scope === null) return null;
+    try {
+      const saved = this.document.defaultView?.localStorage.getItem(scope);
+      const camera = JSON.parse(saved ?? 'null') as StoredMapCamera | null;
+      if (camera && Number.isFinite(camera.lng) && Math.abs(camera.lng) <= 180
+        && Number.isFinite(camera.lat) && Math.abs(camera.lat) <= 90
+        && Number.isFinite(camera.zoom) && camera.zoom >= -2 && camera.zoom <= MAX_MAP_ZOOM
+        && Number.isFinite(camera.bearing)) {
+        return camera;
+      }
+    } catch {
+      // 瀏覽器停用儲存或資料無法讀取時，照常顯示地圖。
+    }
+    return null;
+  }
+
+  private rememberCamera(): void {
+    const scope = this.cameraScope();
+    const map = this.map;
+    if (!map || scope === null || scope !== this.activeCameraScope || this.focusNewWarehouse) return;
+    this.preferredCamera = true;
+    const {lng, lat} = map.getCenter().wrap();
+    const camera: StoredMapCamera = {lng, lat, zoom: map.getZoom(), bearing: map.getBearing()};
+    try {
+      this.document.defaultView?.localStorage.setItem(scope, JSON.stringify(camera));
+    } catch {
+      // 當前畫面仍保留手動調整的範圍。
+    }
   }
 
   private loadMapLibreStyles(): Promise<void> {
@@ -160,10 +286,12 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.resizeObserver?.disconnect();
     this.routeHoverPopup?.remove();
-    this.pointMarkers.forEach((marker) => marker.remove());
-    this.pointPopups.forEach((popup) => popup.remove());
+    this.pointMarkers.forEach((point) => this.removePointMarker(point));
+    this.driverMarkers.forEach((point) => this.removePointMarker(point));
+    this.driverMarkers.clear();
     this.map?.remove();
     this.map = undefined;
   }
@@ -208,56 +336,63 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
     return Math.max(300, Math.min(this.maxMapHeight(), height));
   }
 
-  /**
-   * 重畫倉庫、門市與司機標記。
-   *
-   * 整層清掉重建，不逐點比對差異 —— 一個倉一天的門市是十位數等級，重畫成本可以忽略，
-   * 但省下維護「哪些點該新增／移除」的狀態，拖曳改派時也不會殘留舊點。
-   */
   private drawPoints(
     warehouse: MapPoint | null,
     stores: MapPoint[],
     visible: boolean,
-    driverPoints: MapPoint[],
-    driversVisible: boolean,
   ): void {
     const map = this.map;
-    if (!map) {
-      return;
-    }
-
-    this.pointMarkers.forEach((marker) => marker.remove());
-    this.pointPopups.forEach((popup) => popup.remove());
+    if (!map) return;
+    this.pointMarkers.forEach((point) => this.removePointMarker(point));
     this.pointMarkers = [];
-    this.pointPopups = [];
-
-    if (visible && warehouse) {
-      this.addPointMarker(warehouse, 'warehouse', `倉庫｜${warehouse.label}`);
+    if (!visible) return;
+    if (warehouse) {
+      const rendered = this.createPointMarker(warehouse, 'warehouse', `倉庫｜${warehouse.label}`);
+      if (rendered) this.pointMarkers.push(rendered);
     }
+    for (const store of stores) {
+      const rendered = this.createPointMarker(store, 'store', this.tooltipContent(store));
+      if (rendered) this.pointMarkers.push(rendered);
+    }
+    if (!this.cameraStorageKey()) this.fitOnce(warehouse, stores);
+  }
 
-    if (visible) {
-      for (const store of stores) {
-        this.addPointMarker(store, 'store', this.tooltipContent(store));
+  private drawDriverPoints(drivers: MapPoint[]): void {
+    const visibleIds = new Set(drivers.map((driver) => driver.id));
+    for (const [id, point] of this.driverMarkers) {
+      if (visibleIds.has(id)) continue;
+      this.removePointMarker(point);
+      this.driverMarkers.delete(id);
+    }
+    for (const driver of drivers) {
+      const content = `司機｜${this.tooltipContent(driver)}`;
+      const point = this.driverMarkers.get(driver.id);
+      if (!point) {
+        const rendered = this.createPointMarker(driver, 'driver', content);
+        if (rendered) this.driverMarkers.set(driver.id, rendered);
+        continue;
       }
-    }
-
-    if (driversVisible) {
-      for (const driver of driverPoints) {
-        this.addPointMarker(driver, 'driver', `司機｜${this.tooltipContent(driver)}`);
+      const current = point.marker.getLngLat();
+      if (current.lat !== driver.lat || current.lng !== driver.lng) {
+        point.marker.setLngLat([driver.lng, driver.lat]);
+        point.popup.setLngLat([driver.lng, driver.lat]);
       }
-    }
-
-    // 自動框選不把司機算進去：司機位置每 30 秒變動，框選只在換倉庫時算一次，
-    // 兩者週期對不上；而且司機一旦跑到高雄以外，範圍會被拉到失去意義。
-    if (visible) {
-      this.fitOnce(map, warehouse, stores);
+      if (point.content !== content) {
+        point.popup.setHTML(content);
+        point.content = content;
+      }
     }
   }
 
-  private addPointMarker(point: MapPoint, kind: 'warehouse' | 'store' | 'driver', content: string): void {
+  private removePointMarker({marker, popup}: RenderedPoint): void {
+    marker.remove();
+    popup.remove();
+  }
+
+  private createPointMarker(point: MapPoint, kind: 'warehouse' | 'store' | 'driver', content: string): RenderedPoint | null {
     const maplibregl = this.maplibre;
     const map = this.map;
-    if (!maplibregl || !map) return;
+    if (!maplibregl || !map) return null;
 
     const element = document.createElement('span');
     element.className = kind === 'driver'
@@ -267,6 +402,7 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
     element.setAttribute('aria-hidden', 'true');
 
     const popup = new maplibregl.Popup({closeButton: false, closeOnClick: false, offset: 16})
+      .setLngLat([point.lng, point.lat])
       .setHTML(content);
     const marker = new maplibregl.Marker({element, anchor: 'center'})
       .setLngLat([point.lng, point.lat])
@@ -275,8 +411,7 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
       if (!popup.isOpen()) popup.addTo(map);
     });
     element.addEventListener('mouseleave', () => popup.remove());
-    this.pointMarkers.push(marker);
-    this.pointPopups.push(popup);
+    return {marker, popup, content};
   }
 
   private tooltipContent(point: MapPoint): string {
@@ -296,12 +431,7 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
     })[character]!);
   }
 
-  /**
-   * 更新司機路線 GeoJSON 圖層。
-   *
-   * 直線連點，不走實際道路 —— 線會穿過建物與港灣，長度也不等於里程，
-   * 畫面上要標距離請用看板算出來的 totalDistance。
-   */
+  /** 將路線座標轉成 MapLibre 使用的 GeoJSON。 */
   private drawLines(lines: RouteLine[], visible: boolean): void {
     const map = this.map;
     if (!map) {
@@ -362,7 +492,7 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
    * 每次重畫都 fitBounds 的話，拖一張卡片地圖就跳回全景，使用者放大在看的區域會被蓋掉；
    * 圖層關掉再打開也一樣。換倉庫才需要重新框。
    */
-  private fitOnce(map: maplibregl.Map, warehouse: MapPoint | null, stores: MapPoint[]): void {
+  private fitOnce(warehouse: MapPoint | null, stores: MapPoint[]): void {
     const points = warehouse ? [warehouse, ...stores] : stores;
     const warehouseId = warehouse?.id ?? 0;
     if (points.length === 0 || warehouseId === this.fittedWarehouseId) {
@@ -370,10 +500,16 @@ export class LiveFleetMap implements AfterViewInit, OnDestroy {
     }
 
     this.fittedWarehouseId = warehouseId;
+    this.fitToPoints(points);
+  }
+
+  private fitToPoints(points: MapPoint[], remember = false): void {
+    if (!this.map || !this.maplibre || points.length === 0) return;
     const coordinates = points.map((point) => [point.lng, point.lat] as [number, number]);
-    const bounds = new this.maplibre!.LngLatBounds(coordinates[0], coordinates[0]);
+    const bounds = new this.maplibre.LngLatBounds(coordinates[0], coordinates[0]);
     coordinates.slice(1).forEach((coordinate) => bounds.extend(coordinate));
-    map.fitBounds(bounds, {padding: 56, maxZoom: 14});
+    const eventData = remember ? {rememberFleetCamera: true} : undefined;
+    this.map.fitBounds(bounds, {padding: 56, maxZoom: 14}, eventData);
   }
 
 }

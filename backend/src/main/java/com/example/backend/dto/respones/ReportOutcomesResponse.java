@@ -32,7 +32,8 @@ public record ReportOutcomesResponse(LocalDate from, LocalDate to, LocalDateTime
             LocalDateTime arrivedAt, LocalDateTime deliveredAt, LocalDateTime loadedAt,
             Integer orderedBoxCount, Integer expectedBoxCount, Integer deliveredBoxCount, Integer shortageBoxCount, Integer damagedBoxCount,
             Integer replacementRequiredBoxCount, String loadingIssue, String loadingNotes, List<ItemCheck> items,
-            String orderType, Long parentOrderId, boolean attempted, boolean recovery, String recoveryReason) {}
+            String orderType, Long parentOrderId, boolean attempted, boolean recovery, String recoveryReason,
+            boolean overdueException) {}
     public record ItemCheck(String productCode, String itemName, Integer expectedQuantity,
             Integer loadedQuantity, String unit, String notes, boolean loadingMismatchReported) {}
 }

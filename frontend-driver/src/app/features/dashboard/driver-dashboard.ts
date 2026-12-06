@@ -2,6 +2,7 @@ import {HttpErrorResponse} from '@angular/common/http';
 import {
   AfterViewInit,
   Component,
+  DestroyRef,
   ElementRef,
   OnDestroy,
   TemplateRef,
@@ -24,7 +25,7 @@ import {MatFormFieldModule} from '@angular/material/form-field';
 import {MatIconModule} from '@angular/material/icon';
 import {MatInputModule} from '@angular/material/input';
 import type * as maplibregl from 'maplibre-gl';
-import {Observable, of, single, Subscription, switchMap} from 'rxjs';
+import {Observable, of, single, Subscription, switchMap, timeout, TimeoutError} from 'rxjs';
 import {DriverAuthService} from '../../core/auth/driver-auth.service';
 import {
   clearStoredMapLocation,
@@ -33,6 +34,7 @@ import {
 } from '../../core/location/driver-map-location.storage';
 import {DriverChatSocketService} from '../../core/services/driver-chat-socket.service';
 import {DriverGpsTrackingService} from '../../core/services/driver-gps-tracking.service';
+import {DriverSimulationService} from '../../core/services/driver-simulation.service';
 import {
   AttendanceRecordDto,
   DeliveryRecordResponse,
@@ -44,6 +46,7 @@ import {
   DriverLeaveRequestResponse,
   EmergencyLeaveResponse,
   DriverProfileDto,
+  DriverReturnToWarehouse,
   DriverRouteTask,
   DriverShiftDto,
   DriverMessageDto,
@@ -51,6 +54,8 @@ import {
   DriverTaskStop,
   DriverTaskOrderStatus,
   DriverTasksResponse,
+  GpsPingRequest,
+  MileageLogResponse,
 } from '../../core/services/driver-operations.models';
 import {DriverOperationsService} from '../../core/services/driver-operations.service';
 import {DriverWeather, DriverWeatherService} from '../../core/services/driver-weather.service';
@@ -70,6 +75,11 @@ type ChatViewState = 'loading' | 'ready' | 'empty' | 'error';
 interface DriverTaskSelection {
   route: DriverRouteTask;
   stop: DriverTaskStop;
+}
+
+interface DriverNavigationSelection {
+  task: DriverTaskSelection | null;
+  returnToWarehouse: DriverReturnToWarehouse | null;
 }
 
 interface DriverLeaveForm {
@@ -95,35 +105,46 @@ interface DriverMakeupLeaveForm {
   reason: string;
 }
 
-interface LoadingItemForm {
-  checked: boolean;
-  loadedQuantity: string;
-  notes: string;
-}
-
 type MapPosition = [lng: number, lat: number];
 const DRIVER_ROUTE_SOURCE_ID = 'driver-navigation-route';
 const DRIVER_ROUTE_LAYER_ID = 'driver-navigation-route-line';
 const DRIVER_MAP_DEFAULT_CENTER: MapPosition = [120.3014, 22.6273];
+const DRIVER_MAP_MIN_ZOOM = 13;
+const MILEAGE_FORMATTER = new Intl.NumberFormat('zh-TW', {maximumFractionDigits: 3});
+const DRIVER_MAP_CITY_ZOOM = 15;
+const DRIVER_MAP_STREET_ZOOM = 16;
+const NAVIGATION_ARRIVAL_RADIUS_METERS = 20;
 const OPEN_FREE_MAP_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
+const ATTENDANCE_REFRESH_MS = 60_000;
+const ATTENDANCE_RETRY_MS = 5_000;
+const ATTENDANCE_REQUEST_TIMEOUT_MS = 15_000;
 
-// 找出路線上離 here 最近的點，回傳距離（公尺）與索引。
-export function findNearest(
+// 將定位投影到最近的道路線段，避免尚未抵達端點時就跳到下個頂點。
+export function findNearestRouteSegment(
   here: MapPosition,
   route: MapPosition[],
-): { distance: number; index: number } {
-  let distance = Infinity;
-  let index = 0;
+): { distance: number; index: number; point: MapPosition } | null {
+  const longitudeScale = Math.cos(here[1] * Math.PI / 180);
+  let nearest: { distance: number; index: number; point: MapPosition } | null = null;
 
-  for (let i = 0; i < route.length; i++) {
-    const d = distanceInMeters(here, route[i]);
-    if (d < distance) {
-      distance = d;
-      index = i;
+  for (let index = 0; index + 1 < route.length; index++) {
+    const [lng, lat] = route[index];
+    const [nextLng, nextLat] = route[index + 1];
+    const deltaLng = (nextLng - lng) * longitudeScale;
+    const deltaLat = nextLat - lat;
+    const lengthSquared = deltaLng ** 2 + deltaLat ** 2;
+    if (lengthSquared === 0) continue;
+
+    const projection = ((here[0] - lng) * longitudeScale * deltaLng + (here[1] - lat) * deltaLat) / lengthSquared;
+    const fraction = Math.max(0, Math.min(1, projection));
+    const point: MapPosition = [lng + (nextLng - lng) * fraction, lat + deltaLat * fraction];
+    const distance = distanceInMeters(here, point);
+    if (!nearest || distance < nearest.distance) {
+      nearest = {distance, index, point};
     }
   }
 
-  return {distance, index};
+  return nearest;
 }
 
 function calculateRouteDistance(route: MapPosition[]): number {
@@ -132,14 +153,6 @@ function calculateRouteDistance(route: MapPosition[]): number {
     distance += distanceInMeters(route[i], route[i + 1]);
   }
   return distance;
-}
-
-function calculateRemainingRouteDistance(here: MapPosition, route: MapPosition[]): number {
-  if (route.length === 0) {
-    return 0;
-  }
-
-  return distanceInMeters(here, route[0]) + calculateRouteDistance(route);
 }
 
 function distanceInMeters(from: MapPosition, to: MapPosition): number {
@@ -202,6 +215,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   protected readonly attendance = signal<AttendanceRecordDto | null>(null);
   protected readonly attendanceViewState = signal<AttendanceViewState>('loading');
   protected readonly attendanceError = signal<string | null>(null);
+  protected readonly attendanceActionError = signal<string | null>(null);
   protected readonly isSubmitting = signal(false);
   protected readonly remainingBreakSeconds = signal(0);
   protected readonly publishedShifts = signal<DriverShiftDto[]>([]);
@@ -219,6 +233,9 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     () => this.shiftsByDate().get(this.toIsoDate(this.selectedScheduleDate())) ?? null,
   );
   protected readonly pendingScheduleDates = computed(() => pendingLeaveDatesInMonth(this.leaveRequests(), this.scheduleMonth()));
+  protected readonly approvedPlannedDates = computed(() => new Set(this.leaveRequests()
+    .filter(request => request.requestMode === 'PREPLANNED' && request.status === 'APPROVED' && request.fullDay)
+    .map(request => request.workDate)));
   private readonly scheduleCalendar = viewChild<MatCalendar<Date>>('scheduleCalendar');
   private readonly calendarLeaveComposer = viewChild<ScheduleLeaveComposer>('calendarLeaveComposer');
   protected readonly scheduleDateFilter = (date: Date) => this.calendarLeaveComposer()?.canSelectDate(date) ?? true;
@@ -253,10 +270,12 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     if (view !== 'month') {
       return '';
     }
-    const shift = this.shiftsByDate().get(this.toIsoDate(date));
+    const key = this.toIsoDate(date);
+    const shift = this.shiftsByDate().get(key);
     const status = this.scheduleViewState() === 'loading' ? 'loading'
-      : this.scheduleViewState() === 'error' ? 'unavailable' : shift?.shiftType.toLowerCase() ?? 'not-published';
-    const pending = this.pendingScheduleDates().has(this.toIsoDate(date));
+      : this.scheduleViewState() === 'error' ? 'unavailable'
+      : this.approvedPlannedDates().has(key) ? 'leave' : shift?.shiftType.toLowerCase() ?? 'not-published';
+    const pending = this.pendingScheduleDates().has(key);
     return `shift-cell shift-${status} ${pending ? 'leave-request-pending' : ''} ${this.calendarLeaveComposer()?.dateClass(date) ?? ''}`;
   };
 
@@ -280,12 +299,16 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     onCleanup(() => subscription.unsubscribe());
   });
   protected readonly todayTasks = signal<DriverTasksResponse | null>(null);
-  protected readonly selectedTaskDate = signal(this.toIsoDate(new Date()));
+  private readonly taskDateFormatter = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+  });
+  private readonly currentTaskDate = signal(this.taskDateFormatter.format(new Date()));
+  protected readonly selectedTaskDate = signal(this.currentTaskDate());
   protected readonly datedTasks = signal<DriverTasksResponse | null>(null);
   protected readonly datedTaskViewState = signal<TaskViewState>('loading');
   protected readonly datedTaskError = signal<string | null>(null);
   protected readonly isTodaySelected = computed(
-    () => this.selectedTaskDate() === this.toIsoDate(new Date()),
+    () => this.selectedTaskDate() === this.currentTaskDate(),
   );
   protected readonly visibleTasks = computed(
     () => this.isTodaySelected() ? this.todayTasks() : this.datedTasks(),
@@ -298,35 +321,38 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   );
   protected readonly departureWarehouses = computed(() => {
     const names = this.visibleTasks()?.routes.map(route => route.warehouse.name) ?? [];
-    return [...new Set(names)].join('、') || '尚未指派';
+    return [...new Set(names)].join('、')
+      || (this.isTodaySelected() ? this.returnToWarehouse()?.warehouse.name : null)
+      || '尚未指派';
   });
   private datedTaskRequestId = 0;
-  protected readonly inspectionReady = signal<Record<number, boolean>>({});
-  protected setInspectionReady(routeId: number, passed: boolean): void {
-    this.inspectionReady.update(ready => ({...ready, [routeId]: passed}));
-  }
+  private todayTasksRequest?: Subscription;
   protected readonly taskViewState = signal<TaskViewState>('loading');
   protected readonly taskError = signal<string | null>(null);
-  protected readonly selectedTask = signal<DriverTaskSelection | null>(null);
+  private readonly navigationSelection = signal<DriverNavigationSelection>({task: null, returnToWarehouse: null});
+  protected readonly selectedTask = computed(() => this.navigationSelection().task);
+  protected readonly returnToWarehouse = computed(() => this.navigationSelection().returnToWarehouse);
+  protected readonly navigationNeedsInspection = computed(() => {
+    const selected = this.selectedTask();
+    return selected !== null && !selected.route.preTripPassed;
+  });
   protected readonly activeDeliveryOrderId = signal<number | null>(null);
+  protected readonly receivedBoxCount = signal('');
+  protected readonly damagedBoxCount = signal('0');
+  protected readonly replacementBoxCount = signal('0');
+  protected readonly contentsShortage = signal(false);
   protected readonly deliveryNotes = signal('');
   protected readonly deliveryPhoto = signal<File | null>(null);
   protected readonly deliveryExceptionOpen = signal(false);
   protected readonly deliveryExceptionDescription = signal('');
-  protected readonly activeLoadingOrderId = signal<number | null>(null);
-  protected readonly loadingBoxCount = signal('');
-  protected readonly loadingNotes = signal('');
-  protected readonly loadingItemForms = signal<Record<number, LoadingItemForm>>({});
-  /** 箱數不符時先停一次讓司機再點一遍；改了箱數就要重新確認 */
-  protected readonly loadingMismatchPending = signal(false);
   protected readonly taskActionError = signal<string | null>(null);
   protected readonly taskActionMessage = signal<string | null>(null);
   protected readonly isTaskSubmitting = signal(false);
-  protected readonly startMileageReading = signal('');
-  protected readonly endMileageReading = signal('');
+  protected readonly todayMileage = signal<MileageLogResponse | null | undefined>(undefined);
   protected readonly mileageError = signal<string | null>(null);
   protected readonly mileageMessage = signal<string | null>(null);
   protected readonly isMileageSubmitting = signal(false);
+  private todayMileageRequest?: Subscription;
   protected readonly emergencyLeaves = signal<EmergencyLeaveResponse[]>([]);
   protected readonly emergencyLeaveReason = signal('');
   protected readonly emergencyLeaveError = signal<string | null>(null);
@@ -396,6 +422,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   protected readonly navigationRouteError = signal<string | null>(null);
   protected readonly navigationDistanceMeters = signal<number | null>(null);
   protected readonly navigationDurationSeconds = signal<number | null>(null);
+  protected readonly isNearNavigationDestination = signal(false);
   protected readonly mapLocationStatus = signal('尚未取得目前位置');
   protected readonly activeTab = signal<DriverTab>('map');
   protected readonly isAttendanceSheetExpanded = signal(false);
@@ -441,9 +468,20 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   });
 
   protected readonly gpsTracking = inject(DriverGpsTrackingService);
+  private readonly simulatedLocation = signal<GpsPingRequest | null>(null);
+  protected readonly gpsStatus = computed(() => {
+    if (this.simulatedLocation()) return {label: 'GPS 模擬定位', active: true};
+    if (!this.attendance()?.gpsAllowed) return {label: 'GPS 已停止', active: false};
+    if (this.gpsTracking.locationError()) return {label: 'GPS 暫未回報', active: false};
+    return this.gpsTracking.lastUploadedAt()
+      ? {label: 'GPS 回報中', active: true}
+      : {label: 'GPS 等待定位', active: false};
+  });
 
   private readonly authService = inject(DriverAuthService);
+  private readonly destroyRef = inject(DestroyRef);
   private readonly operations = inject(DriverOperationsService);
+  private readonly simulation = inject(DriverSimulationService);
   private readonly weatherService = inject(DriverWeatherService);
   private readonly router = inject(Router);
   private readonly bottomSheet = inject(MatBottomSheet);
@@ -451,8 +489,9 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   // 目前開著的聊天 Bottom Sheet；null 代表沒開，用來避免連點開出兩層
   private driverChatSheetRef: MatBottomSheetRef | null = null;
   private breakTimer: ReturnType<typeof setInterval> | null = null;
-  private attendanceRefreshTimer: ReturnType<typeof setInterval> | null = null;
-  private leaveRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  private attendanceRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private attendanceRequest?: Subscription;
+  private dashboardRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private maplibre: typeof import('maplibre-gl') | null = null;
   private driverMap: maplibregl.Map | null = null;
   private driverMapReady = false;
@@ -472,6 +511,8 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   private offRouteStreak = 0;
   private lastRecalcAt = 0;
   private mapLocationWatchId: number | null = null;
+  private mapLocationGeneration = 0;
+  private simulationWatch?: Subscription;
   private attendanceSheetPointerId: number | null = null;
   private attendanceSheetPointerStartY: number | null = null;
   private ignoreAttendanceSheetClick = false;
@@ -484,9 +525,26 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.loadAttendance();
     this.loadPublishedShifts();
     this.loadTodayTasks();
+    this.loadTodayMileage();
     this.loadProfile();
     this.loadLeaveRequests();
-    this.leaveRefreshTimer = setInterval(() => {
+    this.dashboardRefreshTimer = setInterval(() => {
+      const today = this.taskDateFormatter.format(new Date());
+      if (today !== this.currentTaskDate()) {
+        const showingToday = this.isTodaySelected();
+        this.currentTaskDate.set(today);
+        if (showingToday) this.selectedTaskDate.set(today);
+        this.todayTasksRequest?.unsubscribe();
+        this.todayTasks.set(null);
+        this.todayMileageRequest?.unsubscribe();
+        this.todayMileage.set(undefined);
+        this.mileageMessage.set(null);
+        this.loadTodayMileage();
+        this.updateNavigationSelection(null);
+      } else if (this.isAttendanceSheetExpanded()) {
+        this.loadTodayMileage();
+      }
+      this.loadTodayTasks();
       if (this.activeTab() === 'schedule') {
         this.loadLeaveRequests();
       }
@@ -515,10 +573,14 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
 
   ngAfterViewInit(): void {
     this.startMapLocationWatch();
+    this.simulationWatch = this.simulation.watchPosition().subscribe((position) => this.setSimulatedPosition(position));
     void this.initializeMap();
   }
 
   ngOnDestroy(): void {
+    this.simulationWatch?.unsubscribe();
+    this.todayTasksRequest?.unsubscribe();
+    this.todayMileageRequest?.unsubscribe();
     // 登出離開工作台時，sheet 還掛在 body 上的 overlay 裡，要一起關掉
     this.driverChatSheetRef?.dismiss();
     this.chatSocket.disconnect();
@@ -526,9 +588,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.stopNavigation();
     this.clearBreakTimer();
     this.clearAttendanceRefreshTimer();
-    if (this.leaveRefreshTimer) {
-      clearInterval(this.leaveRefreshTimer);
-      this.leaveRefreshTimer = null;
+    this.attendanceRequest?.unsubscribe();
+    if (this.dashboardRefreshTimer) {
+      clearInterval(this.dashboardRefreshTimer);
+      this.dashboardRefreshTimer = null;
     }
     this.gpsTracking.stop();
     this.stopMapLocationWatch();
@@ -720,7 +783,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   protected signOut(): void {
+    this.simulationWatch?.unsubscribe();
     this.clearBreakTimer();
+    this.clearAttendanceRefreshTimer();
+    this.attendanceRequest?.unsubscribe();
     this.gpsTracking.stop();
     // 在清掉 token 之前先斷線：不然 5 秒後會用已經失效的 token 重撥
     this.chatSocket.disconnect();
@@ -738,6 +804,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
 
     this.isAttendanceSheetExpanded.update((expanded) => !expanded);
     this.attendanceSheetDragOffset.set(0);
+    if (this.isAttendanceSheetExpanded()) this.loadTodayMileage();
   }
 
   protected startAttendanceSheetDrag(event: PointerEvent): void {
@@ -795,6 +862,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   protected setActiveTab(tab: DriverTab): void {
     this.activeTab.set(tab);
 
+    if (tab === 'tasks') {
+      this.selectTaskDate(this.selectedTaskDate());
+    }
+
     if (tab === 'schedule') {
       this.loadLeaveRequests();
     }
@@ -815,6 +886,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   protected locateOnMap(): void {
+    this.renderNavigationMap(true);
     if (this.navigationRouteState() === 'error') {
       this.navigationRouteError.set(null);
       this.navigationRouteState.set('waiting-location');
@@ -823,11 +895,15 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   protected selectTaskForNavigation(route: DriverRouteTask, stop: DriverTaskStop): void {
-    if (!this.hasCoordinates(stop)) {
+    if (!this.canNavigate(route, stop)) {
       return;
     }
 
     this.updateNavigationSelection({route, stop});
+    this.openNavigationMap();
+  }
+
+  protected openNavigationMap(): void {
     this.isAttendanceSheetExpanded.set(true);
     this.setActiveTab('map');
     if (this.navigationRouteState() === 'waiting-location') {
@@ -835,11 +911,41 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     }
   }
 
-  private updateNavigationSelection(task: DriverTaskSelection | null): void {
-    const previous = this.selectedTask()?.stop;
-    this.selectedTask.set(task);
-    if (task?.stop.orderId === previous?.orderId
-        && task?.stop.lat === previous?.lat && task?.stop.lng === previous?.lng) {
+  protected openTodayTasks(): void {
+    this.activeTab.set('tasks');
+    this.selectTaskDate(this.currentTaskDate());
+  }
+
+  protected setInspectionReady(route: DriverRouteTask, passed: boolean): void {
+    const tasks = this.todayTasks();
+    const current = tasks?.routes.find(task =>
+      task.routeId === route.routeId && task.vehicle.id === route.vehicle.id);
+    if (!tasks || !current || current.preTripPassed === passed) return;
+
+    this.todayTasksRequest?.unsubscribe();
+    const updated = {...current, preTripPassed: passed};
+    this.todayTasks.set({...tasks, routes: tasks.routes.map(task => task === current ? updated : task)});
+    const selected = this.selectedTask();
+    if (selected?.route.routeId === updated.routeId) {
+      this.updateNavigationSelection({...selected, route: updated});
+    }
+  }
+
+  private updateNavigationSelection(
+    task: DriverTaskSelection | null,
+    returnToWarehouse: DriverReturnToWarehouse | null = null,
+  ): void {
+    const {task: previousTask, returnToWarehouse: previousReturn} = this.navigationSelection();
+    this.navigationSelection.set({task, returnToWarehouse});
+    const sameAssignment = task?.route.routeId === previousTask?.route.routeId
+      && task?.route.vehicle.id === previousTask?.route.vehicle.id;
+    const sameReturn = returnToWarehouse?.routeId === previousReturn?.routeId
+      && returnToWarehouse?.warehouse.id === previousReturn?.warehouse.id
+      && returnToWarehouse?.warehouse.lat === previousReturn?.warehouse.lat
+      && returnToWarehouse?.warehouse.lng === previousReturn?.warehouse.lng;
+    if (sameReturn && sameAssignment && task?.route.preTripPassed === previousTask?.route.preTripPassed
+        && task?.stop.orderId === previousTask?.stop.orderId
+        && task?.stop.lat === previousTask?.stop.lat && task?.stop.lng === previousTask?.stop.lng) {
       return;
     }
 
@@ -847,7 +953,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.clearNavigationRoute();
     this.navigationRouteState.set('idle');
     this.navigationRouteError.set(null);
-    if (!task) this.stopNavigation();
+    if (!sameReturn || !sameAssignment || !task?.route.preTripPassed) this.stopNavigation();
+    if (returnToWarehouse && !sameReturn && this.activeTab() === 'map') {
+      this.isAttendanceSheetExpanded.set(true);
+    }
   }
 
   protected isSelectedTask(routeId: number, orderId: number): boolean {
@@ -855,17 +964,16 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     return selected?.route.routeId === routeId && selected.stop.orderId === orderId;
   }
 
-  protected canNavigate(stop: DriverTaskStop): boolean {
-    return this.hasCoordinates(stop);
+  protected canNavigate(route: DriverRouteTask, stop: DriverTaskStop): boolean {
+    return route.preTripPassed && this.isActiveDeliveryStop(stop) && this.hasCoordinates(stop);
   }
 
-  /** 還沒在倉庫點交的單先點交；點交完才能按抵達（後端也會擋） */
-  protected canLoad(stop: DriverTaskStop): boolean {
-    return stop.orderStatus === 'CONFIRMED';
+  private isActiveDeliveryStop(stop: DriverTaskStop): boolean {
+    return this.canMarkArrived(stop) || this.canCompleteDelivery(stop);
   }
 
   protected canMarkArrived(stop: DriverTaskStop): boolean {
-    return stop.orderStatus === 'LOADED';
+    return stop.orderStatus === 'CONFIRMED' || stop.orderStatus === 'LOADED';
   }
 
   protected canCompleteDelivery(stop: DriverTaskStop): boolean {
@@ -875,10 +983,11 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   protected taskStatusLabel(status: DriverTaskOrderStatus): string {
     const labels: Record<DriverTaskOrderStatus, string> = {
       PENDING_CONFIRM: '待確認',
-      CONFIRMED: '待點交',
-      LOADED: '已點交',
+      CONFIRMED: '待抵達',
+      LOADED: '待抵達',
       IN_DELIVERY: '配送中',
       COMPLETED: '已交貨',
+      NO_SIGNATURE: '無人簽收',
       CANCELLED: '已取消',
       FAILED: '配送失敗',
     };
@@ -887,7 +996,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   protected isDeliveryActionOpen(stop: DriverTaskStop): boolean {
-    return this.activeDeliveryOrderId() === stop.orderId;
+    return this.activeDeliveryOrderId() === stop.orderId && this.canCompleteDelivery(stop);
   }
 
   protected openDeliveryAction(stop: DriverTaskStop): void {
@@ -896,6 +1005,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     }
 
     this.activeDeliveryOrderId.set(stop.orderId);
+    this.receivedBoxCount.set('');
+    this.damagedBoxCount.set('0');
+    this.replacementBoxCount.set('0');
+    this.contentsShortage.set(false);
     this.deliveryNotes.set('');
     this.deliveryPhoto.set(null);
     this.deliveryExceptionOpen.set(false);
@@ -906,6 +1019,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
 
   protected closeDeliveryAction(): void {
     this.activeDeliveryOrderId.set(null);
+    this.receivedBoxCount.set('');
+    this.damagedBoxCount.set('0');
+    this.replacementBoxCount.set('0');
+    this.contentsShortage.set(false);
     this.deliveryNotes.set('');
     this.deliveryPhoto.set(null);
     this.deliveryExceptionOpen.set(false);
@@ -918,11 +1035,14 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   protected selectDeliveryPhoto(event: Event): void {
-    const file = (event.target as HTMLInputElement).files?.item(0) ?? null;
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.item(0) ?? null;
+    this.deliveryPhoto.set(null);
     if (!file) {
       return;
     }
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      input.value = '';
       this.taskActionError.set('請選擇 5 MB 以下的 JPG、PNG 或 WebP 圖片。');
       return;
     }
@@ -939,163 +1059,6 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.deliveryExceptionDescription.set((event.target as HTMLTextAreaElement).value);
   }
 
-  protected isLoadingActionOpen(stop: DriverTaskStop): boolean {
-    return this.activeLoadingOrderId() === stop.orderId;
-  }
-
-  protected openLoadingAction(stop: DriverTaskStop): void {
-    if (!this.canLoad(stop)) {
-      return;
-    }
-
-    const route = this.todayTasks()?.routes.find(item => item.stops.some(routeStop => routeStop.orderId === stop.orderId));
-    if (!route || !this.inspectionReady()[route.routeId]) {
-      this.taskActionError.set('請先完成這條路線的點交前安全檢查。');
-      return;
-    }
-
-    this.closeDeliveryAction();
-    this.activeLoadingOrderId.set(stop.orderId);
-    this.loadingBoxCount.set(String(stop.expectedBoxCount));
-    this.loadingNotes.set('');
-    this.loadingItemForms.set(
-      Object.fromEntries((stop.items ?? []).map((item) => [item.id, {
-        checked: false,
-        loadedQuantity: String(item.expectedQuantity),
-        notes: '',
-      }])),
-    );
-    this.loadingMismatchPending.set(false);
-    this.taskActionError.set(null);
-    this.taskActionMessage.set(null);
-  }
-
-  protected closeLoadingAction(): void {
-    this.activeLoadingOrderId.set(null);
-    this.loadingBoxCount.set('');
-    this.loadingNotes.set('');
-    this.loadingItemForms.set({});
-    this.loadingMismatchPending.set(false);
-    this.taskActionError.set(null);
-  }
-
-  protected updateLoadingBoxCount(event: Event): void {
-    this.loadingBoxCount.set((event.target as HTMLInputElement).value);
-    this.loadingMismatchPending.set(false);
-  }
-
-  protected updateLoadingNotes(event: Event): void {
-    this.loadingNotes.set((event.target as HTMLTextAreaElement).value);
-  }
-
-  protected loadingItemForm(itemId: number): LoadingItemForm {
-    return this.loadingItemForms()[itemId] ?? {checked: false, loadedQuantity: '', notes: ''};
-  }
-
-  protected updateLoadingItemChecked(itemId: number, event: Event): void {
-    const checked = (event.target as HTMLInputElement).checked;
-    this.loadingItemForms.update((items) => ({
-      ...items,
-      [itemId]: {...this.loadingItemForm(itemId), checked},
-    }));
-    this.loadingMismatchPending.set(false);
-  }
-
-  protected updateLoadingItemQuantity(itemId: number, event: Event): void {
-    const loadedQuantity = (event.target as HTMLInputElement).value;
-    this.loadingItemForms.update((items) => ({
-      ...items,
-      [itemId]: {...this.loadingItemForm(itemId), loadedQuantity},
-    }));
-    this.loadingMismatchPending.set(false);
-  }
-
-  protected updateLoadingItemNotes(itemId: number, event: Event): void {
-    const notes = (event.target as HTMLInputElement).value;
-    this.loadingItemForms.update((items) => ({
-      ...items,
-      [itemId]: {...this.loadingItemForm(itemId), notes},
-    }));
-  }
-
-  protected submitLoading(stop: DriverTaskStop): void {
-    if (!this.canLoad(stop) || this.isTaskSubmitting()) {
-      return;
-    }
-
-    const rawCount = this.loadingBoxCount().trim();
-    const loadedBoxCount = Number(rawCount);
-    if (!rawCount || !Number.isInteger(loadedBoxCount) || loadedBoxCount < 0) {
-      this.taskActionError.set('請輸入 0 以上的整數箱數。');
-      return;
-    }
-    if (loadedBoxCount > stop.expectedBoxCount) {
-      this.taskActionError.set(`實點箱數不能多於應點的 ${stop.expectedBoxCount} 箱，多出來的請退回倉庫。`);
-      return;
-    }
-    const items = (stop.items ?? []).map((item) => {
-      const form = this.loadingItemForm(item.id);
-      const loadedQuantity = Number(form.loadedQuantity.trim());
-      return {item, form, loadedQuantity};
-    });
-    for (const {item, form, loadedQuantity} of items) {
-      if (!form.checked) {
-        this.taskActionError.set(`請先勾選並核對商品「${item.itemName}」。`);
-        return;
-      }
-      if (!form.loadedQuantity.trim() || !Number.isInteger(loadedQuantity) || loadedQuantity < 0) {
-        this.taskActionError.set(`商品「${item.itemName}」的實點數量必須是 0 以上整數。`);
-        return;
-      }
-      if (loadedQuantity > item.expectedQuantity) {
-        this.taskActionError.set(`商品「${item.itemName}」的實點數量不能超過應到數量。`);
-        return;
-      }
-    }
-    const hasItemMismatch = items.some(({item, loadedQuantity}) => loadedQuantity !== item.expectedQuantity);
-    // 箱數或商品任一不符，一送出就定案，所以第一次按先停下來讓司機再確認。
-    if ((loadedBoxCount !== stop.expectedBoxCount || hasItemMismatch) && !this.loadingMismatchPending()) {
-      this.loadingMismatchPending.set(true);
-      this.taskActionError.set(null);
-      return;
-    }
-
-    this.isTaskSubmitting.set(true);
-    this.taskActionError.set(null);
-    this.taskActionMessage.set(null);
-
-    const notes = this.loadingNotes().trim() || undefined;
-    this.operations.loading({
-      orderId: stop.orderId,
-      loadedBoxCount,
-      notes,
-      items: items.length === 0 ? undefined : items.map(({item, form, loadedQuantity}) => ({
-        orderItemId: item.id,
-        checked: form.checked,
-        loadedQuantity,
-        notes: form.notes.trim() || undefined,
-      })),
-    }).subscribe({
-      next: (response) => {
-        this.applyDeliveryResponse(response);
-        this.closeLoadingAction();
-        if (response.orderStatus === 'LOADED') {
-          this.taskActionMessage.set('點交完成，可以出發配送。');
-        } else {
-          const followUp = response.followUpOrderNumber
-            ? `，明日補送單 ${response.followUpOrderNumber}`
-            : '';
-          this.taskActionError.set(`箱數不符，已建立異常單${followUp}。這張單今天不配送。`);
-        }
-        this.isTaskSubmitting.set(false);
-      },
-      error: (error: unknown) => {
-        this.taskActionError.set(this.getErrorMessage(error, '無法完成點交。'));
-        this.isTaskSubmitting.set(false);
-      },
-    });
-  }
-
   protected arriveAtStop(stop: DriverTaskStop): void {
     if (!this.canMarkArrived(stop) || this.isTaskSubmitting()) {
       return;
@@ -1108,9 +1071,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.operations.arrive({orderId: stop.orderId}).subscribe({
       next: (response) => {
         this.applyDeliveryResponse(response);
-        this.activeDeliveryOrderId.set(stop.orderId);
-        this.taskActionMessage.set('已記錄抵達門市，請完成交貨或等待無人簽收時間。');
+        this.openDeliveryAction({...stop, orderStatus: response.orderStatus});
+        this.taskActionMessage.set('已記錄抵達門市，可登記店員的驗收結果。');
         this.isTaskSubmitting.set(false);
+        this.refreshTodayTasks();
       },
       error: (error: unknown) => {
         this.taskActionError.set(this.getErrorMessage(error, '無法記錄抵達狀態。'));
@@ -1124,15 +1088,44 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
       return;
     }
 
+    const received = Number(this.receivedBoxCount());
+    const damaged = Number(this.damagedBoxCount());
+    const replacement = Number(this.replacementBoxCount());
+    const contentsShortage = this.contentsShortage();
+    const notes = this.optionalDeliveryNotes();
+    if (this.receivedBoxCount() === '' || !Number.isInteger(received)
+        || received < 0 || received > stop.expectedBoxCount) {
+      this.taskActionError.set('請填寫門市實收箱數，須介於 0 與預計箱數之間。');
+      return;
+    }
+    const shortage = stop.expectedBoxCount - received;
+    if (!Number.isInteger(damaged) || damaged < 0 || damaged > received) {
+      this.taskActionError.set('毀損箱數須介於 0 與實收箱數之間。');
+      return;
+    }
+    if (!Number.isInteger(replacement) || replacement < 0 || replacement > shortage + damaged) {
+      this.taskActionError.set('補送箱數須介於 0 與短少、毀損箱數的加總之間。');
+      return;
+    }
+    if (contentsShortage && !notes) {
+      this.taskActionError.set('請在備註填寫門市點出的短少品項與數量。');
+      return;
+    }
+
     this.submitDeliveryResult(
       (photoUrl) =>
         this.operations.deliver({
           orderId: stop.orderId,
-          boxCount: stop.expectedBoxCount,
+          boxCount: received,
+          shortageBoxCount: shortage,
+          contentsShortage,
+          damagedBoxCount: damaged,
+          replacementRequiredBoxCount: replacement,
           photoUrl,
-          notes: this.optionalDeliveryNotes(),
+          notes,
         }),
-      '交貨已完成。',
+      shortage + damaged > 0 || contentsShortage
+        ? '已記錄驗收結果，貨況異常已送交主管。' : '門市驗收已登記。',
     );
   }
 
@@ -1167,6 +1160,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
         this.closeDeliveryAction();
         this.taskActionMessage.set('異常已送出，主管可在異常中心處理。');
         this.isTaskSubmitting.set(false);
+        this.refreshTodayTasks();
       },
       error: (error: unknown) => {
         this.taskActionError.set(this.getErrorMessage(error, '無法送出配送異常。'));
@@ -1175,83 +1169,70 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     });
   }
 
-  protected updateStartMileage(event: Event): void {
-    this.startMileageReading.set((event.target as HTMLInputElement).value);
-  }
-
-  protected updateEndMileage(event: Event): void {
-    this.endMileageReading.set((event.target as HTMLInputElement).value);
-  }
-
   protected canRecordMileage(): boolean {
     return this.isWorkingOrOvertime(this.attendance()?.status);
   }
 
-  protected submitStartMileage(): void {
-    const odometer = this.readOdometer(this.startMileageReading());
-    if (odometer === null || this.isMileageSubmitting()) {
-      return;
-    }
+  protected canStartMileage(): boolean {
+    const mileage = this.todayMileage();
+    return this.canRecordMileage() && mileage !== undefined && !mileage?.startTime && !this.isMileageSubmitting();
+  }
 
-    this.isMileageSubmitting.set(true);
-    this.mileageError.set(null);
-    this.mileageMessage.set(null);
-    this.operations.startMileage({odometer}).subscribe({
-      next: (mileageLog) => {
-        this.startMileageReading.set('');
-        this.mileageMessage.set(`已記錄出車里程 ${mileageLog.startOdometer} km。`);
-        this.isMileageSubmitting.set(false);
-      },
-      error: (error: unknown) => {
-        this.mileageError.set(this.getErrorMessage(error, '無法記錄出車里程。'));
-        this.isMileageSubmitting.set(false);
-      },
+  protected hasOpenMileage(): boolean {
+    const mileage = this.todayMileage();
+    return !!mileage?.startTime && !mileage.endTime;
+  }
+
+  protected canEndMileage(): boolean {
+    return this.canRecordMileage() && this.hasOpenMileage() && !this.isMileageSubmitting();
+  }
+
+  protected isMileageSettlementPending(mileage: MileageLogResponse): boolean {
+    return !!mileage.endTime && mileage.gpsDistanceKm == null && !mileage.mileageSettledAt;
+  }
+
+  protected formatMileageKm(distance: number | null | undefined): string {
+    return distance == null ? '—' : `${MILEAGE_FORMATTER.format(distance)} km`;
+  }
+
+  protected submitStartMileage(): void {
+    if (!this.canStartMileage()) return;
+    this.runMileageAction(() => this.operations.startMileage(), '無法登記出車。', () => {
+      this.mileageMessage.set('已登記出車，開始記錄本趟里程。');
+      this.refreshTodayTasks();
     });
   }
 
   protected submitEndMileage(): void {
-    const odometer = this.readOdometer(this.endMileageReading());
-    if (odometer === null || this.isMileageSubmitting()) {
-      return;
-    }
-
-    this.isMileageSubmitting.set(true);
-    this.mileageError.set(null);
-    this.mileageMessage.set(null);
-    this.operations.endMileage({odometer}).subscribe({
-      next: (mileageLog) => {
-        this.endMileageReading.set('');
-        this.mileageMessage.set(
-          `已記錄收車里程 ${mileageLog.endOdometer} km，本日行駛 ${mileageLog.actualDistance ?? 0} km。`,
-        );
-        this.isMileageSubmitting.set(false);
-      },
-      error: (error: unknown) => {
-        this.mileageError.set(this.getErrorMessage(error, '無法記錄收車里程。'));
-        this.isMileageSubmitting.set(false);
-      },
+    if (!this.canEndMileage()) return;
+    this.runMileageAction(() => this.operations.endMileage(), '無法登記收車。', () => {
+      this.mileageMessage.set('已登記收車。');
+      if (this.returnToWarehouse()) this.updateNavigationSelection(null);
+      this.refreshTodayTasks();
     });
   }
 
-  protected recalculateMileage(): void {
-    if (this.isMileageSubmitting()) {
-      return;
-    }
+  private runMileageAction(
+    action: () => Observable<MileageLogResponse>,
+    errorMessage: string,
+    onSuccess: () => void,
+  ): void {
+    this.todayMileageRequest?.unsubscribe();
     this.isMileageSubmitting.set(true);
     this.mileageError.set(null);
     this.mileageMessage.set(null);
-    this.operations.recalculateMileage().subscribe({
+    action().subscribe({
       next: (mileageLog) => {
-        const gpsDistance = mileageLog.gpsDistanceKm;
-        this.mileageMessage.set(
-          gpsDistance === null || gpsDistance === undefined
-            ? '里程已重新結算。'
-            : `里程已依 GPS 軌跡重新結算：${gpsDistance.toFixed(1)} km。`,
-        );
         this.isMileageSubmitting.set(false);
+        if (mileageLog.date !== this.currentTaskDate()) {
+          this.loadTodayMileage();
+          return;
+        }
+        this.todayMileage.set(mileageLog);
+        onSuccess();
       },
       error: (error: unknown) => {
-        this.mileageError.set(this.getErrorMessage(error, '目前無法重新結算里程。'));
+        this.mileageError.set(this.getErrorMessage(error, errorMessage));
         this.isMileageSubmitting.set(false);
       },
     });
@@ -1645,10 +1626,11 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   protected destinationName(): string {
-    return this.selectedTask()?.stop.storeName ?? '尚無下一送達點';
+    return this.returnToWarehouse()?.warehouse.name ?? this.selectedTask()?.stop.storeName ?? '尚無下一送達點';
   }
 
   protected destinationDetail(): string {
+    if (this.returnToWarehouse()) return '出發倉庫尚未設定座標。';
     const selected = this.selectedTask();
     if (!selected) {
       return this.taskViewState() === 'loading' ? '正在取得今日任務' : '尚無已發布配送任務';
@@ -1657,7 +1639,19 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     return selected.stop.address;
   }
 
+  protected nearDestinationMessage(): string {
+    if (!this.returnToWarehouse()) return '已到門市附近。可到「任務」登記抵達。';
+    if (this.todayMileage() === undefined) return '已到出發倉庫附近，正在確認今日里程。';
+    return this.hasOpenMileage() ? '已到出發倉庫附近，請先收車，再下班打卡。'
+      : '已到出發倉庫附近，可下班打卡。';
+  }
+
   private requestMapLocation(isManualRequest: boolean): void {
+    const simulated = this.simulatedLocation();
+    if (simulated) {
+      this.applyMapPosition([simulated.lng, simulated.lat], null, true, true);
+      return;
+    }
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       this.mapLocationStatus.set('此裝置不支援定位功能');
       return;
@@ -1667,12 +1661,11 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
       this.mapLocationStatus.set('正在取得目前位置...');
     }
 
+    const generation = this.mapLocationGeneration;
     navigator.geolocation.getCurrentPosition(
-      (position) => {
-        this.applyMapPosition(position, true);
-      },
+      (position) => this.applyBrowserPosition(position, generation),
       (error) => {
-        if (isManualRequest || !this.hasStoredMapLocation()) {
+        if (generation === this.mapLocationGeneration && (isManualRequest || !this.hasStoredMapLocation())) {
           this.mapLocationStatus.set(this.getLocationErrorMessage(error));
         }
       },
@@ -1693,10 +1686,11 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
       this.mapLocationStatus.set('正在取得目前位置...');
     }
 
+    const generation = this.mapLocationGeneration;
     this.mapLocationWatchId = navigator.geolocation.watchPosition(
-      (position) => this.applyMapPosition(position, true),
+      (position) => this.applyBrowserPosition(position, generation),
       (error) => {
-        if (this.isNavigating() || !this.hasLiveMapLocation) {
+        if (generation === this.mapLocationGeneration && (this.isNavigating() || !this.hasLiveMapLocation)) {
           this.mapLocationStatus.set(this.getLocationErrorMessage(error));
         }
       },
@@ -1705,6 +1699,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   private stopMapLocationWatch(): void {
+    this.mapLocationGeneration++;
     if (
       this.mapLocationWatchId === null ||
       typeof navigator === 'undefined' ||
@@ -1717,20 +1712,69 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.mapLocationWatchId = null;
   }
 
-  private applyMapPosition(position: GeolocationPosition, animate: boolean): void {
-    const location: MapPosition = [position.coords.longitude, position.coords.latitude];
+  private setSimulatedPosition(position: GpsPingRequest | null): void {
+    const wasSimulated = this.simulatedLocation() !== null;
+    if (!wasSimulated && !position) return;
+    this.simulatedLocation.set(position);
+
+    if (wasSimulated !== (position !== null)) {
+      this.lastMovementLocation = null;
+      this.lastMovementHeading = null;
+      this.offRouteStreak = 0;
+      this.navigationRouteRequest?.unsubscribe();
+      this.clearNavigationRoute();
+      this.navigationRouteError.set(null);
+      this.navigationRouteState.set(this.canNavigateToSelectedDestination() ? 'waiting-location' : 'idle');
+    }
+
+    if (position) {
+      if (!wasSimulated) {
+        this.stopMapLocationWatch();
+        this.gpsTracking.stop();
+      }
+      this.applyMapPosition([position.lng, position.lat], null, true, true);
+      return;
+    }
+
+    this.currentMapLocation = null;
+    this.hasLiveMapLocation = false;
+    this.currentLocationMarker?.remove();
+    this.currentLocationMarker = null;
+    this.mapLocationStatus.set('正在取得目前位置...');
+    this.startMapLocationWatch();
+    if (this.attendance()?.gpsAllowed) this.gpsTracking.start();
+  }
+
+  private applyBrowserPosition(position: GeolocationPosition, generation: number): void {
+    if (generation !== this.mapLocationGeneration || this.simulatedLocation()) return;
+    this.applyMapPosition([position.coords.longitude, position.coords.latitude], position.coords.heading, true);
+  }
+
+  private applyMapPosition(location: MapPosition, gpsHeading: number | null, animate: boolean, simulated = false): void {
     this.hasLiveMapLocation = true;
-    const heading = this.resolveMovementHeading(position.coords.heading, location);
+    const heading = this.resolveMovementHeading(gpsHeading, location);
     if (this.isNavigating()) {
-      this.applyNavigationPosition(location, heading);
+      this.applyNavigationPosition(location, heading, simulated);
     } else {
       this.showMapLocation(location, animate, heading);
     }
     this.lastMovementLocation = location;
-    this.saveMapLocation(location);
-    this.mapLocationStatus.set('已定位至目前位置');
+    if (!simulated) this.saveMapLocation(location);
+    this.mapLocationStatus.set(simulated ? '模擬定位' : '已定位至目前位置');
     if (this.navigationRouteState() === 'waiting-location') {
       this.fetchRoute(true);
+    } else if (simulated) {
+      this.replanFromSimulatedPosition(location);
+    }
+  }
+
+  private replanFromSimulatedPosition(location: MapPosition): void {
+    if (this.activeTab() !== 'map' && !this.isNavigating()) return;
+    const state = this.navigationRouteState();
+    if (state === 'loading' || state === 'waiting-location') return;
+    const nearest = findNearestRouteSegment(location, this.routeLatLng);
+    if (state === 'error' || !nearest || nearest.distance > OFF_ROUTE_METERS) {
+      this.fetchRoute(false);
     }
   }
 
@@ -1843,26 +1887,54 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   private loadAttendance(silent = false): void {
+    if (this.isSubmitting()) return;
+    this.attendanceRequest?.unsubscribe();
     if (!silent) {
       this.attendanceViewState.set('loading');
     }
     this.attendanceError.set(null);
 
-    this.operations.getTodayAttendance().subscribe({
+    this.attendanceRequest = this.operations.getTodayAttendance().pipe(
+      timeout({first: ATTENDANCE_REQUEST_TIMEOUT_MS}),
+    ).subscribe({
       next: (attendance) => this.applyAttendance(attendance),
       error: (error: unknown) => {
         if (this.isNotClockedInError(error)) {
           this.attendance.set(null);
           this.attendanceViewState.set('not-clocked-in');
           this.gpsTracking.stop();
+          this.clearBreakTimer();
           this.clearAttendanceRefreshTimer();
           return;
         }
 
+        if (this.isRetryableAttendanceError(error)) {
+          this.attendanceViewState.set(this.attendance() ? 'ready' : 'error');
+          this.attendanceError.set('暫時無法同步出勤，系統會自動重試。');
+          this.clearAttendanceRefreshTimer();
+          this.startAttendanceRefreshTimer(ATTENDANCE_RETRY_MS);
+          return;
+        }
+
+        this.attendance.set(null);
         this.attendanceViewState.set('error');
         this.attendanceError.set(this.getErrorMessage(error, '無法取得今日出勤狀態。'));
         this.gpsTracking.stop();
+        this.clearBreakTimer();
         this.clearAttendanceRefreshTimer();
+      },
+    });
+  }
+
+  private loadTodayMileage(): void {
+    if (this.isMileageSubmitting() || (this.todayMileageRequest && !this.todayMileageRequest.closed)) return;
+    this.todayMileageRequest = this.operations.getTodayMileage().subscribe({
+      next: (mileage) => {
+        if (this.todayMileage() === undefined) this.mileageError.set(null);
+        this.todayMileage.set(mileage);
+      },
+      error: (error: unknown) => {
+        this.mileageError.set(this.getErrorMessage(error, '無法取得今日里程。'));
       },
     });
   }
@@ -1894,37 +1966,51 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     });
   }
 
-  private loadTodayTasks(): void {
-    this.inspectionReady.set({});
-    this.taskViewState.set('loading');
-    this.taskError.set(null);
+  private refreshTodayTasks(): void {
+    this.todayTasksRequest?.unsubscribe();
+    this.loadTodayTasks();
+  }
 
-    this.operations.getTodayTasks().subscribe({
+  private loadTodayTasks(): void {
+    if (this.isTaskSubmitting() || (this.todayTasksRequest && !this.todayTasksRequest.closed)) return;
+    const requestedDate = this.currentTaskDate();
+    if (!this.todayTasks()) {
+      this.taskViewState.set('loading');
+      this.taskError.set(null);
+    }
+
+    this.todayTasksRequest = this.operations.getTodayTasks().subscribe({
       next: (tasks) => {
+        if (requestedDate !== this.currentTaskDate() || this.isTaskSubmitting()) return;
         this.todayTasks.set(tasks);
         this.taskViewState.set(tasks.routes.length ? 'ready' : 'empty');
+        this.taskError.set(null);
 
-        const taskStops = tasks.routes.flatMap((route) =>
-          route.stops.map((stop) => ({ route, stop })),
-        );
-        const selectedOrderId = this.selectedTask()?.stop.orderId;
-        const nextSelection =
-          taskStops.find((task) => task.stop.orderId === selectedOrderId) ??
-          taskStops.find((task) => this.hasCoordinates(task.stop)) ??
-          null;
-
-        this.updateNavigationSelection(nextSelection);
-        if (this.activeTab() === 'map') {
-          if (this.navigationRouteState() === 'idle') this.fetchRoute(false);
-          this.renderNavigationMap(false);
-        }
+        this.syncNavigationSelection(tasks);
       },
       error: (error: unknown) => {
-        this.todayTasks.set(null);
+        if (requestedDate !== this.currentTaskDate() || this.todayTasks()?.routes.length) return;
         this.taskViewState.set('error');
         this.taskError.set(this.getErrorMessage(error, '無法取得今日配送任務。'));
       },
     });
+  }
+
+  private syncNavigationSelection(tasks: DriverTasksResponse): void {
+    const taskStops = tasks.routes.flatMap((route) =>
+      route.stops.filter((stop) => this.isActiveDeliveryStop(stop)).map((stop) => ({route, stop})),
+    );
+    const selectedOrderId = this.selectedTask()?.stop.orderId;
+    const nextSelection = taskStops.find((task) => task.stop.orderId === selectedOrderId)
+      ?? taskStops.find((task) => this.hasCoordinates(task.stop))
+      ?? null;
+    const returnDestination = taskStops.length || this.attendance()?.status === 'CLOCKED_OUT'
+      ? null : tasks.returnToWarehouse ?? null;
+    this.updateNavigationSelection(nextSelection, returnDestination);
+    if (this.activeTab() === 'map') {
+      if (this.navigationRouteState() === 'idle') this.fetchRoute(false);
+      this.renderNavigationMap(false);
+    }
   }
 
   protected selectTaskDate(date: string): void {
@@ -1934,6 +2020,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.selectedTaskDate.set(date);
     if (this.isTodaySelected()) {
       this.datedTaskRequestId++;
+      this.loadTodayTasks();
       return;
     }
 
@@ -2034,15 +2121,21 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   private runAttendanceAction(action: () => Observable<AttendanceRecordDto>): void {
     this.isSubmitting.set(true);
     this.attendanceError.set(null);
+    this.attendanceActionError.set(null);
+    this.attendanceRequest?.unsubscribe();
+    this.clearAttendanceRefreshTimer();
 
-    action().subscribe({
+    action().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: (attendance) => {
         this.isSubmitting.set(false);
         this.applyAttendance(attendance);
       },
       error: (error: unknown) => {
         this.isSubmitting.set(false);
-        this.attendanceError.set(this.getErrorMessage(error, '出勤操作未完成。'));
+        this.attendanceActionError.set(this.getErrorMessage(error, '出勤操作未完成。'));
+        if (this.isWorkingOrOvertime(this.attendance()?.status)) {
+          this.startAttendanceRefreshTimer(ATTENDANCE_RETRY_MS);
+        }
       },
     });
   }
@@ -2061,6 +2154,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
         this.closeDeliveryAction();
         this.taskActionMessage.set(successMessage);
         this.isTaskSubmitting.set(false);
+        this.refreshTodayTasks();
       },
       error: (error: unknown) => {
         this.taskActionError.set(this.getErrorMessage(error, '配送結果未完成。'));
@@ -2069,7 +2163,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     });
   }
 
-  /** 抵達、交貨、點交的回應都帶 orderId 與新狀態，只用這兩個欄位更新站點 */
+  /** 依配送操作回傳的訂單 ID 與狀態更新站點。 */
   private applyDeliveryResponse(response: Pick<DeliveryRecordResponse, 'orderId' | 'orderStatus'>): void {
     this.todayTasks.update((tasks) => {
       if (!tasks) {
@@ -2088,6 +2182,8 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
         })),
       };
     });
+    const tasks = this.todayTasks();
+    if (tasks) this.syncNavigationSelection(tasks);
   }
 
   private optionalDeliveryNotes(): string | undefined {
@@ -2100,27 +2196,16 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     return file ? this.operations.uploadDeliveryPhoto(file).pipe(switchMap((response) => of(response.url))) : of(undefined);
   }
 
-  private readOdometer(value: string): number | null {
-    const normalizedValue = value.trim();
-    if (!normalizedValue) {
-      this.mileageError.set('請輸入里程表讀數。');
-      return null;
-    }
-
-    const odometer = Number(normalizedValue);
-    if (!Number.isInteger(odometer) || odometer < 0) {
-      this.mileageError.set('請輸入 0 以上的整數里程。');
-      return null;
-    }
-
-    return odometer;
-  }
-
   private applyAttendance(attendance: AttendanceRecordDto): void {
     this.attendance.set(attendance);
     this.attendanceViewState.set('ready');
     this.attendanceError.set(null);
     this.remainingBreakSeconds.set(Math.max(0, attendance.remainingBreakSeconds));
+
+    if (attendance.status === 'CLOCKED_OUT') {
+      this.attendanceActionError.set(null);
+      if (this.returnToWarehouse()) this.updateNavigationSelection(null);
+    }
 
     if (attendance.status === 'ON_BREAK') {
       this.gpsTracking.stop();
@@ -2136,7 +2221,7 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
       this.clearAttendanceRefreshTimer();
     }
 
-    if (attendance.gpsAllowed) {
+    if (attendance.gpsAllowed && !this.simulatedLocation()) {
       this.gpsTracking.start();
       return;
     }
@@ -2174,17 +2259,20 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     return status === 'WORKING' || status === 'OVERTIME';
   }
 
-  private startAttendanceRefreshTimer(): void {
+  private startAttendanceRefreshTimer(delay = ATTENDANCE_REFRESH_MS): void {
     if (this.attendanceRefreshTimer !== null) {
       return;
     }
 
-    this.attendanceRefreshTimer = setInterval(() => this.loadAttendance(true), 60_000);
+    this.attendanceRefreshTimer = setTimeout(() => {
+      this.attendanceRefreshTimer = null;
+      this.loadAttendance(true);
+    }, delay);
   }
 
   private clearAttendanceRefreshTimer(): void {
     if (this.attendanceRefreshTimer !== null) {
-      clearInterval(this.attendanceRefreshTimer);
+      clearTimeout(this.attendanceRefreshTimer);
       this.attendanceRefreshTimer = null;
     }
   }
@@ -2213,7 +2301,8 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.driverMap = new maplibregl.Map({
       container: mapElement,
       center: DRIVER_MAP_DEFAULT_CENTER,
-      zoom: 12,
+      zoom: DRIVER_MAP_CITY_ZOOM,
+      minZoom: DRIVER_MAP_MIN_ZOOM,
       maxZoom: 19,
       maxPitch: 0,
       dragRotate: true,
@@ -2274,16 +2363,6 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     }
 
     this.currentLocationMarker.setRotation(this.isNavigating() ? 0 : (heading ?? 0));
-
-    if (this.isNavigating() && heading !== null) {
-      this.driverMap.easeTo({
-        center: location,
-        bearing: heading,
-        zoom: Math.max(this.driverMap.getZoom(), 16),
-        duration: animate ? 500 : 0,
-      });
-    }
-
     this.renderNavigationMap(animate);
   }
 
@@ -2296,23 +2375,26 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   private renderNavigationMap(animate: boolean): void {
+    const destination = this.destinationLocation();
+    const location = this.currentMapLocation;
+    const hasPosition = this.hasLiveMapLocation && location !== null;
+    const nearby = hasPosition && destination !== null
+      && distanceInMeters(location, destination) <= NAVIGATION_ARRIVAL_RADIUS_METERS;
+    this.isNearNavigationDestination.set(nearby);
+
     const maplibregl = this.maplibre;
     if (!maplibregl || !this.driverMap || !this.driverMapReady) {
       return;
     }
 
-    const destination = this.destinationLocation();
+    const duration = animate ? 500 : 0;
     if (!destination) {
       this.destinationMarker?.remove();
       this.destinationMarker = null;
       this.destinationPopup?.remove();
       this.destinationPopup = null;
       if (this.currentMapLocation) {
-        this.driverMap.easeTo({
-          center: this.currentMapLocation,
-          zoom: 15,
-          duration: animate ? 500 : 0,
-        });
+        this.centerOnNavigationPosition(this.currentMapLocation, duration);
       }
       return;
     }
@@ -2339,45 +2421,40 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
       .setText(this.destinationName())
       .addTo(this.driverMap);
 
-    if (!this.currentMapLocation) {
-      this.driverMap.easeTo({center: destination, zoom: 15, duration: animate ? 500 : 0});
-      return;
+    if (nearby) {
+      this.setNavigationRoute([]);
+    } else if (this.routeLatLng.length > 0) {
+      const match = hasPosition ? findNearestRouteSegment(location, this.routeLatLng) : null;
+      const coordinates = match && match.distance <= OFF_ROUTE_METERS
+        ? [match.point, ...this.routeLatLng.slice(match.index + 1)]
+        : this.routeLatLng;
+      this.setNavigationRoute(coordinates);
     }
 
-    if (this.isNavigating()) {
-      if (this.routeLatLng.length > 0) {
-        this.setNavigationRoute(this.routeLatLng);
-      }
+    this.centerOnNavigationPosition(this.currentMapLocation ?? destination, duration);
+  }
 
-      // 導航中只跟著司機位置移動；即使道路路線還沒回傳，也不可縮放到 A/B 全覽。
-      this.driverMap.easeTo({center: this.currentMapLocation, duration: 0});
-      return;
-    }
+  private centerOnNavigationPosition(location: MapPosition, duration: number): void {
+    if (!this.driverMap) return;
 
-    if (this.routeLatLng.length === 0) {
-      this.driverMap.fitBounds(this.mapBounds(this.currentMapLocation, destination), {
-        padding: {top: 94, right: 24, bottom: 310, left: 24},
-        duration: animate ? 500 : 0,
-        maxZoom: 15,
-      });
-      return;
-    }
-    this.setNavigationRoute(this.routeLatLng);
-    // 預覽中：框住整條路線給司機看全貌。
-    this.driverMap.fitBounds(this.mapBounds(this.currentMapLocation, destination), {
-      padding: {top: 94, right: 24, bottom: 310, left: 24},
-      duration: animate ? 500 : 0,
-      maxZoom: 15,
+    const navigating = this.isNavigating();
+    const minimumZoom = navigating ? DRIVER_MAP_STREET_ZOOM : DRIVER_MAP_CITY_ZOOM;
+    this.currentLocationMarker?.setRotation(navigating ? 0 : (this.lastMovementHeading ?? 0));
+    this.driverMap.easeTo({
+      center: location,
+      bearing: navigating ? (this.lastMovementHeading ?? 0) : 0,
+      zoom: Math.max(this.driverMap.getZoom(), minimumZoom),
+      duration,
     });
   }
 
   private destinationLocation(): MapPosition | null {
-    const stop = this.selectedTask()?.stop;
-    if (!stop || !this.hasCoordinates(stop)) {
+    const destination = this.returnToWarehouse()?.warehouse ?? this.selectedTask()?.stop;
+    if (!destination || !this.hasCoordinates(destination)) {
       return null;
     }
 
-    return [stop.lng, stop.lat];
+    return [destination.lng, destination.lat];
   }
 
   private createMapMarkerElement(className: string, label: string): HTMLDivElement {
@@ -2393,10 +2470,6 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     element.className = 'driver-location-marker';
     element.setAttribute('aria-label', '目前位置');
     return element;
-  }
-
-  private mapBounds(from: MapPosition, to: MapPosition) {
-    return new this.maplibre!.LngLatBounds(from, from).extend(to);
   }
 
   private setNavigationRoute(coordinates: MapPosition[]): void {
@@ -2440,10 +2513,11 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     });
   }
 
-  private hasCoordinates(
-    stop: DriverTaskStop,
-  ): stop is DriverTaskStop & { lat: number; lng: number } {
-    return typeof stop.lat === 'number' && typeof stop.lng === 'number';
+  private hasCoordinates<T extends {lat: number | null; lng: number | null}>(
+    position: T,
+  ): position is T & {lat: number; lng: number} {
+    return typeof position.lat === 'number' && Number.isFinite(position.lat)
+      && typeof position.lng === 'number' && Number.isFinite(position.lng);
   }
 
   /** 用本地年月日組 YYYY-MM-DD；toISOString 會先轉 UTC，台灣早上 8 點前會變成前一天 */
@@ -2487,6 +2561,11 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     return this.getBackendMessage(error).includes('尚未打上班卡');
   }
 
+  private isRetryableAttendanceError(error: unknown): boolean {
+    return error instanceof TimeoutError || error instanceof HttpErrorResponse
+      && (error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500);
+  }
+
   private getErrorMessage(error: unknown, fallback: string): string {
     if (error instanceof HttpErrorResponse) {
       if (error.status === 401) {
@@ -2517,6 +2596,8 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
   }
 
   private fetchRoute(animate: boolean) {
+    const selected = this.selectedTask();
+    if (!this.canNavigateToSelectedDestination()) return;
     const to = this.destinationLocation();
     if (!to) {
       return;
@@ -2529,15 +2610,13 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.navigationRouteRequest?.unsubscribe();
     this.navigationRouteError.set(null);
     this.navigationRouteState.set('loading');
-    this.navigationRouteRequest = this.operations.gpsRoute({
-      fromLat: from[1],
-      fromLng: from[0],
-      toLat: to[1],
-      toLng: to[0],
-    }).subscribe({
+    const routeRequest = selected
+      ? this.operations.gpsRoute(selected.route.routeId, {fromLat: from[1], fromLng: from[0], toLat: to[1], toLng: to[0]})
+      : this.operations.returnRoute({lat: from[1], lng: from[0]});
+    this.navigationRouteRequest = routeRequest.subscribe({
       next: (res): void => {
         if (res.path.length < 2) {
-          this.showRouteError('道路規劃沒有回傳可畫的路線。', animate);
+          this.showRouteError('道路規劃沒有回傳可畫的路線。', animate, true);
           return;
         }
         this.routeLatLng = res.path.map(([lat, lng]) => [lng, lat]);
@@ -2548,11 +2627,16 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
         this.navigationDurationSeconds.set(res.duration);
         this.navigationRouteState.set('ready');
         this.renderNavigationMap(animate);
+        const current = this.currentMapLocation;
+        if (this.simulatedLocation() && current && distanceInMeters(from, current) > OFF_ROUTE_METERS) {
+          this.replanFromSimulatedPosition(current);
+        }
       },
       error: (error: HttpErrorResponse) =>
         this.showRouteError(error.status === 0
           ? '網路連線中斷，無法取得道路路線。'
-          : '無法規劃到目的地的道路，請確認定位後再試。', animate),
+          : this.getErrorMessage(error, '無法規劃到目的地的道路，請確認定位後再試。'),
+          animate, error.status === 0 || error.status >= 500),
     });
   }
 
@@ -2565,15 +2649,15 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.setNavigationRoute([]);
   }
 
-  private showRouteError(message: string, animate: boolean): void {
-    this.clearNavigationRoute();
+  private showRouteError(message: string, animate: boolean, preservePrevious = false): void {
+    if (!preservePrevious) this.clearNavigationRoute();
     this.navigationRouteError.set(message);
     this.navigationRouteState.set('error');
     this.renderNavigationMap(animate);
   }
 
   protected startNavigation(): void {
-    if (this.isNavigating() || this.navigationRouteState() !== 'ready') {
+    if (!this.canNavigateToSelectedDestination() || this.isNavigating() || this.navigationRouteState() !== 'ready') {
       return;
     }
 
@@ -2581,13 +2665,13 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     this.attendanceSheetDragOffset.set(0);
     this.isNavigating.set(true);
     this.offRouteStreak = 0;
-    if (this.currentMapLocation) {
-      this.showMapLocation(this.currentMapLocation, true, this.lastMovementHeading);
-    } else {
-      this.focusNavigationOrigin();
-    }
-    this.renderNavigationMap(false);
+    this.renderNavigationMap(true);
     void this.requestWakeLock();
+  }
+
+  private canNavigateToSelectedDestination(): boolean {
+    const selected = this.selectedTask();
+    return selected ? this.canNavigate(selected.route, selected.stop) : this.destinationLocation() !== null;
   }
 
   protected stopNavigation(): void {
@@ -2597,35 +2681,23 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
     void this.releaseWakeLock();
   }
 
-  private focusNavigationOrigin(): void {
-    if (!this.driverMap || !this.currentMapLocation) {
-      return;
-    }
-
-    this.driverMap.easeTo({
-      center: this.currentMapLocation,
-      zoom: Math.max(this.driverMap.getZoom(), 16),
-      duration: 500,
-    });
-  }
-
-  private applyNavigationPosition(here: MapPosition, heading: number | null): void {
-    if (this.routeLatLng.length === 0) {
+  private applyNavigationPosition(here: MapPosition, heading: number | null, simulated = false): void {
+    const match = findNearestRouteSegment(here, this.routeLatLng);
+    if (!match) {
       this.showMapLocation(here, false, heading);
       return;
     }
-    const {distance, index} = findNearest(here, this.routeLatLng);
-    if (distance > OFF_ROUTE_METERS) {
-      this.offRouteStreak++;
-    } else {
+    if (match.distance <= OFF_ROUTE_METERS) {
       this.offRouteStreak = 0;
-      this.routeLatLng = this.routeLatLng.slice(index);
-      this.updateRemainingRouteMetrics(here);
+      this.routeLatLng = this.routeLatLng.slice(match.index);
+      this.updateRemainingRouteMetrics(here, match.point);
+    } else if (!simulated) {
+      this.offRouteStreak++;
     }
     this.showMapLocation(here, false, heading);
 
     if (
-      this.offRouteStreak >= OFF_ROUTE_STREAK && Date.now() - this.lastRecalcAt > RECALC_COOLDOWN_MS
+      !simulated && this.offRouteStreak >= OFF_ROUTE_STREAK && Date.now() - this.lastRecalcAt > RECALC_COOLDOWN_MS
     ) {
       this.lastRecalcAt = Date.now();
       this.offRouteStreak = 0;
@@ -2634,9 +2706,10 @@ export class DriverDashboard implements AfterViewInit, OnDestroy {
 
   }
 
-  private updateRemainingRouteMetrics(here: MapPosition): void {
-    const calculatedDistance =
-      calculateRemainingRouteDistance(here, this.routeLatLng) * this.routeDistanceScale;
+  private updateRemainingRouteMetrics(here: MapPosition, pointOnRoute: MapPosition): void {
+    const remainingRoute = [pointOnRoute, ...this.routeLatLng.slice(1)];
+    const calculatedDistance = (distanceInMeters(here, pointOnRoute) + calculateRouteDistance(remainingRoute))
+      * this.routeDistanceScale;
     const currentDistance = this.navigationDistanceMeters();
     const remainingDistance = Math.max(
       0,

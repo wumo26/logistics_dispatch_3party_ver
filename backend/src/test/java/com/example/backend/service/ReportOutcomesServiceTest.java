@@ -241,19 +241,24 @@ class ReportOutcomesServiceTest {
         assertEquals(0, filtered.delivery().fullDeliveryRate());
     }
 
-    @Test void requiresLatestInspectionToMatchTaskDriverVehicleVersionAndNotBeInvalidated() {
-        for (long id = 1; id <= 6; id++) route(id, day);
+    @Test void usesTheLatestInspectionForTheSameDriverVehicleAndDateAcrossRouteVersions() {
+        for (long id = 1; id <= 6; id++) {
+            route(id, day);
+            routes.get((int) id - 1).setVehicleId(30L + id);
+        }
         inspect(1, 1, true); inspect(2, 1, false); // newest check wins
         inspect(3, 2, true).setInvalidatedAt(now.minusHours(1));
         inspect(4, 3, true).setDriverId(999L);
-        inspect(5, 4, true).setRouteVersion(2);
+        var reused = inspect(5, 4, true);
+        reused.setRouteVersion(2);
+        reused.setRouteId(99L);
         inspect(6, 5, true).setVehicleId(999L);
         inspect(7, 6, true);
         route(7, day.plusDays(1)); inspect(8, 7, true); // future task excluded
         var result = service.outcomes(range, null, now).safety();
-        assertEquals(6, result.assignedRoutes()); assertEquals(2, result.inspectedRoutes());
-        assertEquals(1, result.passedRoutes()); assertEquals(1, result.failedRoutes());
-        assertEquals(4, result.missingInspectionRoutes()); assertEquals(50, result.inspectionPassRate());
+        assertEquals(6, result.assignedRoutes()); assertEquals(3, result.inspectedRoutes());
+        assertEquals(2, result.passedRoutes()); assertEquals(1, result.failedRoutes());
+        assertEquals(3, result.missingInspectionRoutes()); assertEquals(200.0 / 3, result.inspectionPassRate());
     }
 
     @Test void zeroDenominatorsRemainNullAndFutureOrdersDoNotLookLikeFailures() {
@@ -384,8 +389,9 @@ class ReportOutcomesServiceTest {
         r.setVehicleId(30L); r.setVersion(1); r.setStatus(RouteStatus.PUBLISHED); routes.add(r);
     }
     private PreTripInspection inspect(long id, long route, boolean passed) {
-        var r = new PreTripInspection(); r.setId(id); r.setRouteId(route); r.setDriverId(20L); r.setVehicleId(30L);
-        r.setRouteVersion(1); r.setWorkDate(routes.stream().filter(t -> t.getId() == route).findFirst().orElseThrow().getDate());
+        var assignment = routes.stream().filter(t -> t.getId() == route).findFirst().orElseThrow();
+        var r = new PreTripInspection(); r.setId(id); r.setRouteId(route); r.setDriverId(assignment.getDriverId()); r.setVehicleId(assignment.getVehicleId());
+        r.setRouteVersion(1); r.setWorkDate(assignment.getDate());
         r.setSubmittedAt(day.atTime(8, 0)); r.setPassed(passed); inspections.add(r); return r;
     }
 }

@@ -75,6 +75,7 @@ class DeliveryServiceTest {
         route.setDriverId(DRIVER_ID);
         route.setStatus(RouteStatus.PUBLISHED);
         when(routesDAO.findById(ROUTE_ID)).thenReturn(Optional.of(route));
+        when(routesDAO.findForOrderForUpdate(ORDER_ID)).thenReturn(Optional.of(route));
 
         order = new OrdersEntity();
         order.setId(ORDER_ID);
@@ -291,12 +292,24 @@ class DeliveryServiceTest {
     }
 
     @Test
-    void 沒點交不能抵達() {
-        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+    void 沒通過安全檢查不能直接抵達() {
+        doThrow(new IllegalArgumentException("安全檢查尚未通過"))
+                .when(preTripInspectionService).requirePassed(DRIVER_ID, ROUTE_ID);
+        assertThrows(IllegalArgumentException.class,
                 () -> service.arrive(DRIVER_ID, arrive()));
 
-        assertTrue(e.getMessage().contains("只有已點交的訂單可以登記抵達"), e.getMessage());
         assertEquals(OrderStatus.CONFIRMED, order.getStatus());
+        verify(deliveryRecordsDAO, never()).save(any());
+    }
+
+    @Test
+    void 已通過安全檢查可直接抵達且不建立倉庫點交紀錄() {
+        service.arrive(DRIVER_ID, arrive());
+
+        verify(preTripInspectionService).requirePassed(DRIVER_ID, ROUTE_ID);
+        assertEquals(OrderStatus.IN_DELIVERY, order.getStatus());
+        assertNull(order.getLoadedAt());
+        verify(deliveryRecordsDAO).save(any(DeliveryRecordsEntity.class));
     }
 
     @Test
@@ -311,7 +324,7 @@ class DeliveryServiceTest {
     }
 
     @Test
-    void 無人簽收的重送單號仍是NS開頭() {
+    void 無人簽收立即建立異常且重送顯示原單號() {
         order.setStatus(OrderStatus.IN_DELIVERY);
         DeliveryRecordsEntity inProgress = new DeliveryRecordsEntity();
         inProgress.setId(80L);
@@ -325,7 +338,10 @@ class DeliveryServiceTest {
         var response = service.noSignature(DRIVER_ID, request);
 
         assertEquals(OrderStatus.NO_SIGNATURE, order.getStatus());
-        assertTrue(response.getFollowUpOrderNumber().startsWith("NS-"), response.getFollowUpOrderNumber());
+        assertEquals(order.getOrderNumber(), response.getFollowUpOrderNumber());
+        verify(exceptionCasesDAO).save(argThat(item -> item.getQueuedAt() != null
+                && Long.valueOf(DRIVER_ID).equals(item.getAssignedDriverId())
+                && item.getReviewAvailableAt().equals(item.getQueuedAt().toLocalDate().plusDays(1).atTime(6, 0))));
     }
 
     private void givenActiveDriver(long driverId) {

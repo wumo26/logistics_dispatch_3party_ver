@@ -25,6 +25,9 @@ public class OrderItemsEntity {
     @JoinColumn(name = "order_id", nullable = false)
     private OrdersEntity order;
 
+    @Column(name = "product_id")
+    private Long productId;
+
     @Column(length = 50)
     private String productCode;
 
@@ -86,6 +89,14 @@ public class OrderItemsEntity {
 
     public String getProductCode() {
         return productCode;
+    }
+
+    public Long getProductId() {
+        return productId;
+    }
+
+    public void setProductId(Long productId) {
+        this.productId = productId;
     }
 
     public void setProductCode(String productCode) {

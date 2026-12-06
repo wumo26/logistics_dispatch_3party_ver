@@ -4,11 +4,11 @@ import com.example.backend.dao.MileageLogsDAO;
 import com.example.backend.entity.MileageLogsEntity;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.List;
 
 /** 定期重試已收車但因 GPS 點不足或 OSRM 暫時失敗而尚未結算的里程。 */
 @Service
@@ -18,28 +18,26 @@ public class MileageSettlementRetryScheduler {
 
     private final MileageLogsDAO mileageLogsDAO;
     private final VehicleMileageSettlementService vehicleMileageSettlementService;
+    private final TransactionTemplate transactionTemplate;
 
     public MileageSettlementRetryScheduler(
             MileageLogsDAO mileageLogsDAO,
-            VehicleMileageSettlementService vehicleMileageSettlementService
+            VehicleMileageSettlementService vehicleMileageSettlementService,
+            PlatformTransactionManager transactionManager
     ) {
         this.mileageLogsDAO = mileageLogsDAO;
         this.vehicleMileageSettlementService = vehicleMileageSettlementService;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
     @Scheduled(cron = "0 */15 * * * *", zone = "Asia/Taipei")
-    @Transactional
     public void retryUnsettledMileage() {
-        List<Long> ids = mileageLogsDAO.findByMileageSettledAtIsNullAndEndTimeIsNotNull().stream()
-                .filter(item -> item.getRouteId() != null && item.getVehicleId() != null)
-                .map(MileageLogsEntity::getId)
-                .toList();
-        for (Long id : ids) {
-            retryOne(id);
+        for (Long id : mileageLogsDAO.findUnsettledMileageIds()) {
+            transactionTemplate.executeWithoutResult(status -> retryOne(id));
         }
     }
 
-    public void retryOne(Long id) {
+    private void retryOne(Long id) {
         MileageLogsEntity mileage = mileageLogsDAO.findByIdForUpdate(id).orElse(null);
         if (mileage == null || mileage.getMileageSettledAt() != null
                 || mileage.getEndTime() == null) {
