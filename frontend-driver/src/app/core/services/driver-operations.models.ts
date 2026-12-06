@@ -119,7 +119,7 @@ export interface DriverLeaveRequestResponse {
   requestMode: LeaveRequestMode;
   driverId: number;
   driverName: string;
-  driverShiftId: number;
+  driverShiftId: number | null;
   workDate: string;
   requestedLeaveType: LeaveType;
   leaveType: LeaveType;
@@ -142,10 +142,8 @@ export interface DriverLeaveRequestResponse {
   lastUpdatedAt: string;
 }
 
-export interface DriverPlannedLeaveGroupRequest {
-  leaveType: Exclude<LeaveType, 'ABSENT'>;
+export interface DriverPlannedLeaveGroupRequest extends Omit<DriverLeaveRequest, 'workDate'> {
   workDates: string[];
-  reason: string;
 }
 
 export interface DriverPlannedLeaveBatchRequest {
@@ -260,6 +258,7 @@ export interface DeliverRequest {
   orderId: number;
   boxCount: number;
   shortageBoxCount?: number;
+  contentsShortage?: boolean;
   damagedBoxCount?: number;
   replacementRequiredBoxCount?: number;
   photoUrl?: string;
@@ -294,12 +293,8 @@ export interface DeliveryRecordResponse {
   exceptionCaseId: number | null;
 }
 
-export interface MileageRequest {
-  odometer: number;
-}
-
 export interface MileageLogResponse {
-  id: number;
+  id: number | null;
   driverId: number;
   date: string;
   startOdometer: number | null;
@@ -308,7 +303,12 @@ export interface MileageLogResponse {
   endTime: string | null;
   actualDistance: number | null;
   actualDurationMinutes: number | null;
+  gpsStartOdometerKm?: number | null;
+  gpsEndOdometerKm?: number | null;
   gpsDistanceKm?: number | null;
+  liveDistanceKm?: number | null;
+  liveOdometerKm?: number | null;
+  vehicleCumulativeMileageKm?: number | null;
   mileageSettledAt?: string | null;
 }
 
@@ -317,11 +317,18 @@ export interface DriverTasksResponse {
   driverId: number;
   driverName: string;
   routes: DriverRouteTask[];
+  returnToWarehouse?: DriverReturnToWarehouse | null;
+}
+
+export interface DriverReturnToWarehouse {
+  routeId: number;
+  warehouse: DriverTaskWarehouse;
 }
 
 export interface DriverRouteTask {
   routeId: number;
   status: string;
+  preTripPassed: boolean;
   warehouse: DriverTaskWarehouse;
   vehicle: DriverTaskVehicle;
   totalDistance: number | null;
@@ -411,6 +418,7 @@ export type DriverTaskOrderStatus =
   | 'LOADED'
   | 'IN_DELIVERY'
   | 'COMPLETED'
+  | 'NO_SIGNATURE'
   | 'CANCELLED'
   | 'FAILED';
 

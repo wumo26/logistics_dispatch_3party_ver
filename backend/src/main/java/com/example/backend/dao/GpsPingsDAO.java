@@ -1,6 +1,7 @@
 package com.example.backend.dao;
 
 import com.example.backend.entity.GpsPingsEntity;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -15,11 +16,34 @@ public interface GpsPingsDAO extends JpaRepository<GpsPingsEntity, Long> {
 
     Optional<GpsPingsEntity> findTopByDriverIdOrderByTimestampDesc(Long driverId);
 
+    @Query("""
+            select p from GpsPingsEntity p
+            where p.driverId = :driverId and p.timestamp between :from and :to
+            order by p.timestamp, p.id
+            """)
     List<GpsPingsEntity> findAllByDriverIdAndTimestampBetweenOrderByTimestampAsc(
-            Long driverId,
-            LocalDateTime from,
-            LocalDateTime to
+            @Param("driverId") Long driverId,
+            @Param("from") LocalDateTime from,
+            @Param("to") LocalDateTime to
     );
+
+    interface TrackPoint {
+        long getId();
+        LocalDateTime getTimestamp();
+        Double getLat();
+        Double getLng();
+    }
+
+    @Query("""
+            select p.id as id, p.timestamp as timestamp, p.lat as lat, p.lng as lng
+            from GpsPingsEntity p
+            where p.driverId = :driverId and p.timestamp between :cursorTime and :through
+              and (p.timestamp > :cursorTime or p.id > :cursorId)
+            order by p.timestamp, p.id
+            """)
+    List<TrackPoint> findTrackPointsAfter(@Param("driverId") Long driverId,
+            @Param("cursorTime") LocalDateTime cursorTime, @Param("cursorId") long cursorId,
+            @Param("through") LocalDateTime through, Pageable limit);
 
     @Query("""
             select g from GpsPingsEntity g

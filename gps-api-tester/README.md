@@ -6,10 +6,10 @@ GPS Signal Lab 是物流系統的獨立 GPS API 測試工具。它可以取得�
 
 - 取得一次或持續追蹤真實 GPS
 - 使用搖桿、方向鍵或 `WASD` 模擬移動
-- 手動輸入緯度與經度
+- 手動輸入緯度與經度，直接移到指定位置
 - 設定每步移動 1、5、10、25 或 50 公尺
 - 司機登入、查詢出勤與上班打卡
-- 手動送出 GPS，或在停止移動後自動送出
+- 手動送出 GPS，或在移動時自動回報
 - 顯示 HTTP 狀態、Request Body 與 Response
 
 ## 系統需求
@@ -23,6 +23,8 @@ GPS Signal Lab 是物流系統的獨立 GPS API 測試工具。它可以取得�
 ## 快速啟動
 
 ### 1. 啟動後端
+
+用模擬座標測司機端與主管地圖時，在本機的 `backend/.env` 加上 `GPS_SIMULATION_ENABLED=true`。
 
 在專案根目錄開啟 PowerShell：
 
@@ -39,8 +41,8 @@ cd backend
 
 ```powershell
 cd gps-api-tester
-pnpm install
-pnpm dev
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm exec next dev --hostname localhost --port 4204
 ```
 
 開啟：
@@ -54,7 +56,7 @@ http://localhost:4204
 若依賴已安裝但 PowerShell 找不到 pnpm，也可執行：
 
 ```powershell
-node .\node_modules\vinext\dist\cli.js dev --host localhost
+node .\node_modules\next\dist\bin\next dev --hostname localhost --port 4204
 ```
 
 若出現 `ERR_PNPM_IGNORED_BUILDS`，代表 pnpm 正在阻擋套件安裝 scripts。不要直接批准所有 scripts；應先由維護者檢查套件，再決定是否執行 `pnpm approve-builds`。
@@ -95,15 +97,19 @@ node .\node_modules\vinext\dist\cli.js dev --host localhost
 ### 5. 模擬位置
 
 - 拖動搖桿，或使用方向鍵／`WASD`。
+- 綠點會依座標移動並留下近期軌跡，接近邊緣時畫面會跟上位置。
 - 用「每步」選擇移動距離。
-- 也可以直接修改 `LAT` 與 `LNG`。
-- 開啟「位置變更後自動送出」時，停止移動約 0.55 秒會送出一次。
+- 也可以輸入 `LAT` 緯度與 `LNG` 經度，再按「移到此座標」或 Enter 更新位置。
+- 手動移動會停止真實 GPS 追蹤，讓模擬位置保持在指定點。
+- 模擬器的預設位置在高雄鼓山。開啟「位置變更後自動送出」會先回報目前位置，移動時最多每秒回報一次，停止後會補送最後的位置。
+- 模擬回報啟用期間，主管地圖會優先顯示該司機的模擬位置。關掉自動送出或登出可解除優先顯示。
+- 在同一台電腦用 `http://localhost:4001/` 開啟司機端，登入模擬器使用的同一組司機帳號。送出模擬座標後，司機地圖及導航會使用該位置，並顯示「模擬定位」。
 
 每次 POST 都會新增一筆 `gps_pings` 軌跡資料。不要長時間快速移動並開啟自動送出，以免產生過多測試資料。
 
 ### 6. 送出 GPS
 
-按「送出目前 GPS」，頁面會呼叫：
+真實定位會呼叫下方的 API。搖桿和手動輸入的座標會使用 `POST /api/driver/gps/simulated`。
 
 ```http
 POST /api/driver/gps

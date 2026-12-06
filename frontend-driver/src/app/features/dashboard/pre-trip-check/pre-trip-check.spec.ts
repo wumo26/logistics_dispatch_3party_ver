@@ -48,6 +48,15 @@ describe('點交前安全檢查', () => {
     expect(api.getPreTripInspection).toHaveBeenCalledTimes(2);expect(fixture.nativeElement.querySelector('.submit').disabled).toBe(true);
     expect(fixture.nativeElement.querySelector('input[type=number]').value).toBe('');expect(URL.revokeObjectURL).toHaveBeenCalled();
   });
+  it('重新取得同一條路線時保留正在填寫的安全檢查', async () => {
+    await complete();
+    fixture.componentRef.setInput('route', {...route, vehicle: {...route.vehicle}});
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(api.getPreTripInspection).toHaveBeenCalledTimes(1);
+    expect(fixture.nativeElement.querySelector('.submit').disabled).toBe(false);
+  });
   it('任務查詢失敗不以預設通過放行', async () => {
     api.getPreTripInspection.mockReturnValue(throwError(() => new Error('withdrawn')));
     fixture.componentRef.setInput('route',{...route,routeId:4});fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();

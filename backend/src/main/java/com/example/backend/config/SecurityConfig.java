@@ -68,7 +68,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/reports/**")
                         .hasRole(AuthService.ROLE_ADMIN)
                         .requestMatchers("/api/admin-users/**", "/api/drivers/**", "/api/warehouses/**", "/api/stores/**",
-                                "/api/vehicles/**", "/api/orders/**", "/api/dispatch/**", "/api/fuel-prices/**",
+                                "/api/vehicles/**", "/api/orders/**", "/api/products/**", "/api/dispatch/**", "/api/fuel-prices/**",
                                 "/api/vehicle-maintenance/**",
                                 "/api/exceptions/**", "/api/geocode/**")
                         .hasRole(AuthService.ROLE_ADMIN)

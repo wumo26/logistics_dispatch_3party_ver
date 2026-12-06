@@ -13,6 +13,10 @@ const emptyChecks = (): Record<PreTripCheckKey, boolean> => ({alcoholTested: fal
 export class PreTripCheck implements OnDestroy {
   readonly route = input.required<DriverRouteTask>();
   readonly passedChange = output<boolean>();
+  private readonly assignmentKey = computed(() => {
+    const route = this.route();
+    return `${route.routeId}:${route.vehicle.id}`;
+  });
   private readonly api = inject(DriverOperationsService);
   protected readonly loading = signal(true);
   protected readonly saving = signal(false);
@@ -36,11 +40,11 @@ export class PreTripCheck implements OnDestroy {
 
   constructor() {
     effect(() => {
-      this.route();
+      this.assignmentKey();
       untracked(() => {
         this.fetch?.unsubscribe(); this.save?.unsubscribe(); this.clearPreviews();
         this.result.set(null); this.alcohol.set(''); this.checks.set(emptyChecks()); this.files.set({}); this.saving.set(false);
-        this.passedChange.emit(false); this.load();
+        this.load();
       });
     });
   }

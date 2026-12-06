@@ -8,6 +8,7 @@ import {DriverOperationsService} from '../../../core/services/driver-operations.
 
 export type CalendarLeaveMode = 'planned' | 'temporary' | 'makeup';
 type RequestedLeaveType = DriverLeaveRequest['leaveType'];
+const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 export function calendarDateKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -29,6 +30,7 @@ export class ScheduleLeaveComposer {
   readonly shifts = input<DriverShiftDto[]>([]);
   readonly month = input.required<Date>();
   readonly scheduleReady = input(false);
+  readonly todayClockedIn = input(false);
   readonly requests = input<DriverLeaveRequestResponse[]>([]);
   readonly requestsLoading = input(false);
   readonly requestsAvailable = input(false);
@@ -39,6 +41,7 @@ export class ScheduleLeaveComposer {
   readonly leaveType = signal<RequestedLeaveType | ''>('');
   readonly selectedDates = signal<string[]>([]);
   readonly reason = signal('');
+  readonly partialDay = signal(false);
   readonly leaveStart = signal('');
   readonly leaveEnd = signal('');
   readonly submitting = signal(false);
@@ -56,19 +59,23 @@ export class ScheduleLeaveComposer {
     {value: 'MENSTRUAL', label: '生理假'}, {value: 'SPECIAL', label: '特殊事由'},
   ] as const;
   readonly modeLabel = computed(() => this.modes.find(mode => mode.value === this.activeMode())?.label ?? '');
+  readonly timeRequired = computed(() => this.activeMode() === 'temporary' && this.todayClockedIn());
   readonly timeError = computed(() => {
-    if (this.activeMode() === 'planned' || !this.activeMode()) return '';
+    if (!this.partialDay()) return this.timeRequired() ? '已打上班卡，請勾選時段並填寫開始與結束時間。' : '';
     const start = this.leaveStart(), end = this.leaveEnd();
-    if (!!start !== !!end) return '部分時段請填完整的開始與結束時間。';
-    return start && end <= start ? '結束時間必須晚於開始時間。' : '';
+    if (!start || !end) return '請填寫開始與結束時間。';
+    if (!CLOCK_TIME.test(start) || !CLOCK_TIME.test(end)) return '請填寫有效的開始與結束時間。';
+    return end <= start ? '結束時間必須晚於開始時間。' : '';
   });
+  private readonly partialPeriod = computed(() => this.partialDay() && !this.timeError()
+    ? {leaveStart: this.leaveStart(), leaveEnd: this.leaveEnd()} : null);
   readonly newReplies = computed(() => this.requests().filter(request => request.status !== 'PENDING'
     && !request.driverReadAt && request.reviewedAt).sort((left, right) => right.reviewedAt!.localeCompare(left.reviewedAt!)));
   readonly guide = computed(() => {
+    if (this.activeMode() === 'temporary') return `申請日期固定為今天 ${todayInTaipei()}，不必選日期。`;
     if (!this.leaveType()) return '先選假別，再點上方日曆選日期。';
-    return this.activeMode() === 'planned' ? '點上方日曆複選明天以後的上班日；再次點選即可取消。'
-      : this.activeMode() === 'makeup' ? '點上方日曆複選今天以前的已發布上班日；有打卡的日期須填起訖時間。'
-        : `申請日期固定為今天 ${todayInTaipei()}，不必選日期。`;
+    return this.activeMode() === 'planned' ? '可複選明天以後的日期。班表尚未建立也能先申請，核准後會帶入班表。'
+      : '點上方日曆複選今天以前的已發布上班日。';
   });
   private readonly api = inject(DriverOperationsService);
   private readonly destroyRef = inject(DestroyRef);
@@ -76,7 +83,7 @@ export class ScheduleLeaveComposer {
   private readonly notifyCalendar = effect(() => {
     this.activeMode(); this.leaveType(); this.selectedDates(); this.shifts(); this.scheduleReady();
     this.requests(); this.requestsLoading(); this.requestsAvailable(); this.submitting();
-    this.timeError(); this.leaveStart(); this.leaveEnd();
+    this.partialPeriod();
     untracked(() => this.calendarChange.emit());
   });
 
@@ -86,7 +93,7 @@ export class ScheduleLeaveComposer {
     this.clear();
     this.activeMode.set(mode);
     if (mode === 'temporary') this.selectedDates.set([todayInTaipei()]);
-    if (mode !== 'makeup') this.goToToday.emit();
+    if (mode === 'temporary') this.goToToday.emit();
   }
 
   cancel(): void {
@@ -97,7 +104,17 @@ export class ScheduleLeaveComposer {
 
   private clear(): void {
     this.selectedDates.set([]); this.leaveType.set(''); this.reason.set(''); this.evidence.set(null);
-    this.leaveStart.set(''); this.leaveEnd.set(''); this.error.set(''); this.message.set('');
+    this.setPartialDay(false); this.message.set('');
+  }
+
+  setPartialDay(enabled: boolean): void {
+    if (this.submitting()) return;
+    this.partialDay.set(enabled);
+    this.error.set('');
+    if (!enabled) {
+      this.leaveStart.set('');
+      this.leaveEnd.set('');
+    }
   }
 
   chooseType(type: RequestedLeaveType): void {
@@ -105,22 +122,26 @@ export class ScheduleLeaveComposer {
     this.leaveType.set(type); this.error.set('');
   }
 
-  private conflicting(date: string): boolean {
-    return this.requests().some(request => request.workDate === date && request.status !== 'REJECTED'
-      && !(this.activeMode() === 'makeup' && (request.requestMode === 'SYSTEM_NO_SHOW' || request.requestMode === 'TEMPORARY')
-        && request.submissionSource === 'SYSTEM' && request.fullDay && request.status === 'PENDING')
-      && !(request.status === 'APPROVED' && (this.activeMode() === 'temporary' || this.activeMode() === 'makeup')
-        && !this.timeError() && !request.fullDay && this.leaveStart() && this.leaveEnd()
-        && request.leaveStart && request.leaveEnd
-        && (this.leaveEnd() <= request.leaveStart.slice(0, 5) || this.leaveStart() >= request.leaveEnd.slice(0, 5))));
+  private conflicting(date: string, allowIncompleteTime = false): boolean {
+    const period = this.partialPeriod();
+    return this.requests().some(request => {
+      if (request.workDate !== date || request.status === 'REJECTED') return false;
+      if (this.activeMode() === 'makeup' && (request.requestMode === 'SYSTEM_NO_SHOW' || request.requestMode === 'TEMPORARY')
+        && request.submissionSource === 'SYSTEM' && request.fullDay && request.status === 'PENDING') return false;
+      if (request.status === 'PENDING' || request.fullDay || !request.leaveStart || !request.leaveEnd) return true;
+      if (!period) return !allowIncompleteTime || !this.partialDay();
+      const existingStart = request.leaveStart.length === 5 ? `${request.leaveStart}:00` : request.leaveStart;
+      const existingEnd = request.leaveEnd.length === 5 ? `${request.leaveEnd}:00` : request.leaveEnd;
+      return `${period.leaveStart}:00` < existingEnd && existingStart < `${period.leaveEnd}:00`;
+    });
   }
 
-  readonly selectionBlocked = computed(() => this.selectedDates().some(date => this.conflicting(date)));
+  readonly selectionBlocked = computed(() => this.selectedDates().some(date => this.conflicting(date, true)));
 
   private readonly discardNewlyBlockedDates = effect(() => {
     if (!this.activeMode() || this.activeMode() === 'temporary') return;
     const selected = this.selectedDates();
-    const available = selected.filter(date => !this.conflicting(date));
+    const available = selected.filter(date => !this.conflicting(date, true));
     if (available.length !== selected.length) {
       this.selectedDates.set(available);
       this.error.set('已有待審或已核准重疊申請的日期已取消選取，不能重複申請。');
@@ -141,10 +162,12 @@ export class ScheduleLeaveComposer {
     const today = todayInTaipei();
     if (this.activeMode() === 'temporary') return false;
     if (this.conflicting(key)) return false;
-    // 選日期只依目前已發布班表，不以打卡紀錄或整天補請候選清單鎖住上班日。
-    // 有無打卡、時段／各日班次是否合法仍由提交 API 在同一交易中驗證。
-    return (this.activeMode() === 'makeup' ? key < today : key > today)
-      && this.scheduleReady() && this.shifts().some(shift => shift.workDate === key && shift.shiftType === 'WORK');
+    if (!this.scheduleReady()) return false;
+    const shift = this.shifts().find(item => item.workDate === key);
+    if (this.activeMode() === 'planned') {
+      return key > today && (shift ? shift.shiftType === 'WORK' : date.getDay() !== 0);
+    }
+    return key < today && shift?.shiftType === 'WORK';
   }
 
   dateClass(date: Date): string {
@@ -185,18 +208,17 @@ export class ScheduleLeaveComposer {
     if (dates.some(date => mode === 'planned' ? date <= today : mode === 'makeup' ? date >= today : date !== today)) {
       this.error.set('日期不符合申請類型，請重新選擇。'); return;
     }
-    if (dates.some(date => this.conflicting(date))) {this.error.set('所選日期已有待審核或已核准的申請，請移除後再送出。'); return;}
     if (this.timeError()) {this.error.set(this.timeError()); return;}
+    if (dates.some(date => this.conflicting(date))) {this.error.set('所選日期已有待審申請或已核准的重疊時段。'); return;}
+    const period = this.partialPeriod();
     let operation: Observable<DriverLeaveRequestResponse[]>;
     if (mode === 'planned') {
-      operation = this.api.submitPlannedLeaveBatches({groups: [{workDates: dates, leaveType: type, reason}]})
+      operation = this.api.submitPlannedLeaveBatches({groups: [{workDates: dates, leaveType: type, reason, ...period}]})
         .pipe(map(batches => batches.flatMap(batch => batch.items)));
     } else if (mode === 'temporary') {
-      operation = this.api.submitLeaveRequest({workDate: today, leaveType: type, reason,
-        leaveStart: this.leaveStart() || undefined, leaveEnd: this.leaveEnd() || undefined}).pipe(map(saved => [saved]));
+      operation = this.api.submitLeaveRequest({workDate: today, leaveType: type, reason, ...period}).pipe(map(saved => [saved]));
     } else {
-      const request = {workDates: dates, leaveType: type, reason,
-        ...(this.leaveStart() ? {leaveStart: this.leaveStart(), leaveEnd: this.leaveEnd()} : {})};
+      const request = {workDates: dates, leaveType: type, reason, ...period};
       operation = this.evidence() ? this.api.uploadLeaveEvidencePhoto(this.evidence()!).pipe(
         switchMap(upload => this.api.submitMakeupLeaveBatch({...request, evidencePhotoUrl: upload.url})))
         : this.api.submitMakeupLeaveBatch(request);

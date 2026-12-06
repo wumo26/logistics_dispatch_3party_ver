@@ -28,6 +28,10 @@ public class RouteMetricsResponse {
     private Integer remainingDriveMinutes;
     private Long nextOrderId;
     private Long nextStoreId;
+    private double[][] nextStopPath;
+    private double[][] returnToWarehousePath;
+    private Long returnWarehouseId;
+    private String returnWarehouseName;
     private LocalDateTime estimatedNextArrivalAt;
     private LocalDateTime estimatedReturnAt;
     private LocalDateTime gpsTimestamp;
@@ -177,6 +181,14 @@ public class RouteMetricsResponse {
     public void setNextOrderId(Long nextOrderId) { this.nextOrderId = nextOrderId; }
     public Long getNextStoreId() { return nextStoreId; }
     public void setNextStoreId(Long nextStoreId) { this.nextStoreId = nextStoreId; }
+    public double[][] getNextStopPath() { return nextStopPath; }
+    public void setNextStopPath(double[][] nextStopPath) { this.nextStopPath = nextStopPath; }
+    public double[][] getReturnToWarehousePath() { return returnToWarehousePath; }
+    public void setReturnToWarehousePath(double[][] path) { this.returnToWarehousePath = path; }
+    public Long getReturnWarehouseId() { return returnWarehouseId; }
+    public void setReturnWarehouseId(Long returnWarehouseId) { this.returnWarehouseId = returnWarehouseId; }
+    public String getReturnWarehouseName() { return returnWarehouseName; }
+    public void setReturnWarehouseName(String returnWarehouseName) { this.returnWarehouseName = returnWarehouseName; }
     public LocalDateTime getEstimatedNextArrivalAt() { return estimatedNextArrivalAt; }
     public void setEstimatedNextArrivalAt(LocalDateTime estimatedNextArrivalAt) {
         this.estimatedNextArrivalAt = estimatedNextArrivalAt;

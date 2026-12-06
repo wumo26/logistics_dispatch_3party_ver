@@ -16,27 +16,30 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PreTripInspectionServiceTest {
-    PreTripInspectionDAO dao; RoutesDAO routes; MileageLogsDAO mileage; PreTripPhotoStorageService photos;
+    PreTripInspectionDAO dao; RoutesDAO routes; PreTripPhotoStorageService photos;
     OrdersDAO orders;
     PreTripInspectionService service; RoutesEntity route;
     @BeforeEach void setup() {
-        dao = mock(PreTripInspectionDAO.class); routes = mock(RoutesDAO.class); mileage = mock(MileageLogsDAO.class);
+        dao = mock(PreTripInspectionDAO.class); routes = mock(RoutesDAO.class);
         photos = mock(PreTripPhotoStorageService.class); DriversDAO drivers = mock(DriversDAO.class);
         DriversEntity driver = new DriversEntity(); driver.setIsActive(true); when(drivers.findById(1L)).thenReturn(Optional.of(driver));
         route = new RoutesEntity(); route.setId(3L); route.setDriverId(1L); route.setVehicleId(2L); route.setStatus(RouteStatus.PUBLISHED);
         route.setDate(LocalDate.now(ZoneId.of("Asia/Taipei")));
         when(routes.findForUpdate(3L)).thenReturn(Optional.of(route)); when(routes.findById(3L)).thenReturn(Optional.of(route));
         orders = mock(OrdersDAO.class);
-        service = new PreTripInspectionService(dao, routes, drivers, mileage, orders, photos);
+        service = new PreTripInspectionService(dao, routes, drivers, orders, photos);
     }
     @AfterEach void cleanup() { if (TransactionSynchronizationManager.isSynchronizationActive()) TransactionSynchronizationManager.clearSynchronization(); }
     PreTripInspectionRequest request(String concentration) {
         return new PreTripInspectionRequest(3L, new BigDecimal(concentration), true,true,true,true,true,true,true,true,true,true);
     }
     @Test void 未檢查不能點交或出車() { assertThrows(IllegalArgumentException.class, () -> service.requirePassed(1L,3L)); }
-    @Test void 當次人車版本通過才放行() {
+    @Test void 同日同人車通過即可沿用且換車須重做() {
         PreTripInspection record = new PreTripInspection(); record.passed = true;
-        when(dao.findFirstByRouteIdAndDriverIdAndVehicleIdAndRouteVersionAndInvalidatedAtIsNullOrderByIdDesc(3L,1L,2L,1)).thenReturn(Optional.of(record));
+        when(dao.findFirstByDriverIdAndVehicleIdAndWorkDateAndInvalidatedAtIsNullOrderByIdDesc(1L, 2L, route.getDate()))
+                .thenReturn(Optional.of(record));
+        assertSame(route, service.requirePassed(1L,3L));
+        route.setVersion(2);
         assertSame(route, service.requirePassed(1L,3L));
         route.setVehicleId(9L); assertThrows(IllegalArgumentException.class, () -> service.requirePassed(1L,3L));
     }
@@ -69,17 +72,6 @@ class PreTripInspectionServiceTest {
         assertThrows(IllegalArgumentException.class, () -> service.submit(1L,request("0"),photo,photo,photo));
         verify(photos).discard("a.jpg"); verify(dao,never()).saveAndFlush(any());
     }
-    @Test void 完成檢查仍能撤回且所有紀錄作廢() {
-        when(routes.findByDateForUpdate(route.getDate())).thenReturn(List.of(route));
-        PreTripInspection record = new PreTripInspection(); when(dao.findByRouteIdAndInvalidatedAtIsNull(3L)).thenReturn(List.of(record));
-        service.prepareWithdraw(route.getDate()); assertNotNull(record.invalidatedAt);
-    }
-    @Test void 已起登里程的檢查在撤回後保留() {
-        when(routes.findByDateForUpdate(route.getDate())).thenReturn(List.of(route));
-        when(mileage.findAllByRouteIdOrderByStartTimeAsc(3L)).thenReturn(List.of(new MileageLogsEntity()));
-        service.prepareWithdraw(route.getDate());
-        verify(dao, never()).findByRouteIdAndInvalidatedAtIsNull(3L);
-    }
     @Test void 撤回後已接貨仍可出車但不能再點交其他訂單() {
         route.setStatus(RouteStatus.DRAFT);
         OrdersEntity order = new OrdersEntity();
@@ -87,7 +79,8 @@ class PreTripInspectionServiceTest {
         when(orders.findByRouteIdForUpdate(3L)).thenReturn(List.of(order));
         PreTripInspection record = new PreTripInspection();
         record.passed = true;
-        when(dao.findFirstByRouteIdAndDriverIdAndVehicleIdAndRouteVersionAndInvalidatedAtIsNullOrderByIdDesc(3L,1L,2L,1)).thenReturn(Optional.of(record));
+        when(dao.findFirstByDriverIdAndVehicleIdAndWorkDateAndInvalidatedAtIsNullOrderByIdDesc(1L, 2L, route.getDate()))
+                .thenReturn(Optional.of(record));
         assertSame(route, service.requirePassedForDeparture(1L, 3L));
         assertThrows(IllegalArgumentException.class, () -> service.requirePassed(1L, 3L));
     }

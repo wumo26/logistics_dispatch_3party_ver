@@ -10,6 +10,14 @@
         <mat-icon aria-hidden="true">add</mat-icon>
         新增訂單
       </button>
+      <button type="button" class="button-secondary create-product-button" (click)="openProductForm()">
+        <mat-icon aria-hidden="true">add</mat-icon>
+        新增商品
+      </button>
+      <button type="button" class="button-secondary manage-product-button" (click)="openProductManager()">
+        <mat-icon aria-hidden="true">inventory_2</mat-icon>
+        管理商品
+      </button>
       <button
         type="button"
         class="button-secondary template-order-button"
@@ -78,27 +86,27 @@
         </label>
       </div>
 
-      <div class="date-filter-bar" role="group" aria-label="配送日期篩選">
-        <span class="date-filter-title">配送日期</span>
+      <div class="date-filter-bar" role="group" [attr.aria-label]="isCompletionFilter() ? '完成日期篩選' : '配送日期篩選'">
+        <span class="date-filter-title">{{ isCompletionFilter() ? '完成日期' : '配送日期' }}</span>
         <label class="date-filter-field">
           <span>開始日期</span>
-          <input type="date" [value]="deliveryDateFrom()" [max]="deliveryDateTo() || '9999-12-31'"
+          <input type="date" [value]="displayedDates().from" [max]="activeDates().to || '9999-12-31'"
             [attr.aria-invalid]="dateRangeError() ? 'true' : null"
             [attr.aria-describedby]="dateRangeError() ? 'order-date-error' : null"
-            (input)="updateDeliveryDate('from', $event)" />
+            (input)="updateFilterDate('from', $event)" />
         </label>
         <span class="date-filter-separator" aria-hidden="true">～</span>
         <label class="date-filter-field">
           <span>結束日期</span>
-          <input type="date" [value]="deliveryDateTo()" [min]="deliveryDateFrom() || '0001-01-01'"
+          <input type="date" [value]="displayedDates().to" [min]="activeDates().from || '0001-01-01'"
             [attr.aria-invalid]="dateRangeError() ? 'true' : null"
             [attr.aria-describedby]="dateRangeError() ? 'order-date-error' : null"
-            (input)="updateDeliveryDate('to', $event)" />
+            (input)="updateFilterDate('to', $event)" />
         </label>
         <div class="date-filter-actions">
           <button type="button" (click)="showTodayOrders()">今天</button>
-          <button type="button" (click)="clearDeliveryDates()"
-            [disabled]="!deliveryDateFrom() && !deliveryDateTo()">清除日期</button>
+          <button type="button" (click)="clearFilterDates()"
+            [disabled]="!activeDates().from && !activeDates().to">清除日期</button>
         </div>
       </div>
       @if (dateRangeError()) {
@@ -129,7 +137,11 @@
               <span class="order-id">{{ order.id }}</span>
               <strong>{{ order.store }}</strong>
               <span>{{ order.area }} · {{ order.deliveryWindow }}</span>
-              <span class="order-row-date">配送日期 {{ order.raw.deliveryDate || '未提供' }}</span>
+              @if (order.status === '已完成') {
+                <span class="order-row-date">完成日期 {{ order.raw.completionDate || '未提供' }}</span>
+              } @else {
+                <span class="order-row-date">配送日期 {{ order.raw.deliveryDate || '未提供' }}</span>
+              }
             </span>
 
             <span class="order-row-meta">
@@ -164,6 +176,12 @@
             <dt>配送日期</dt>
             <dd>{{ order.raw.deliveryDate || '未提供' }}</dd>
           </div>
+          @if (order.status === '已完成') {
+            <div>
+              <dt>完成日期</dt>
+              <dd>{{ order.raw.completionDate || '未提供' }}</dd>
+            </div>
+          }
           <div>
             <dt>配送時段</dt>
             <dd>{{ order.deliveryWindow }}</dd>
@@ -249,32 +267,53 @@
             <input type="text" readonly [value]="orderForm().orderNumber" />
           </label>
           <label>
-            <span>店家</span>
-            <select [value]="orderForm().storeId" (change)="updateOrderNumber('storeId', $event)">
-              @for (store of stores(); track store.id ?? store.storeCode) {
-                <option [value]="store.id">{{ store.storeCode }} · {{ store.name }}</option>
-              }
-            </select>
-          </label>
-          <label>
             <span>出貨倉庫</span>
             <select
+              name="warehouseId"
               [value]="orderForm().warehouseId"
+              [disabled]="isSaving()"
               (change)="updateOrderNumber('warehouseId', $event)"
             >
-              @for (warehouse of warehouses(); track warehouse.id ?? warehouse.warehouseCode) {
-                <option [value]="warehouse.id">
+              <option value="0" disabled>請選擇出貨倉庫</option>
+              @for (warehouse of activeWarehouses(); track warehouse.id ?? warehouse.warehouseCode) {
+                <option [value]="warehouse.id" [selected]="warehouse.id === orderForm().warehouseId">
                   {{ warehouse.warehouseCode }} · {{ warehouse.name }}
                 </option>
               }
             </select>
           </label>
+          @let storeOptions = warehouseStoreOptions();
+          <label>
+            <span>配送門市</span>
+            <select name="storeId" [value]="orderForm().storeId"
+              [disabled]="isSaving() || storeOptions.stores.length === 0"
+              (change)="updateOrderNumber('storeId', $event)">
+              <option value="0" disabled [selected]="!selectedStoreIsEligible()">
+                @switch (storeOptions.status) {
+                  @case ('idle') { 請先選擇出貨倉庫 }
+                  @case ('loading') { 正在載入配送門市… }
+                  @case ('error') { 無法載入配送門市 }
+                  @default { {{ storeOptions.stores.length ? '請選擇配送門市' : '此倉庫目前沒有可配送的門市' }} }
+                }
+              </option>
+              @for (store of storeOptions.stores; track store.id) {
+                <option [value]="store.id" [selected]="store.id === orderForm().storeId">
+                  {{ store.storeCode }} · {{ store.name }}
+                </option>
+              }
+            </select>
+          </label>
+          @if (storeOptions.status === 'error') {
+            <div class="order-form__wide">
+              <button type="button" class="button-secondary" (click)="loadWarehouseStores()">重試載入門市</button>
+            </div>
+          }
           <label>
             <span>配送日期</span>
             <input type="date" required [value]="orderForm().deliveryDate" (input)="updateOrderText('deliveryDate', $event)" />
           </label>
           <p class="order-form__wide scheduling-rule-hint">
-            訂單可指定未來配送日；核准進入待排車前，系統會檢查門市是否位於出貨倉庫的允許配送範圍內。
+            門市選項依出貨倉庫的配送範圍顯示。訂單可指定未來配送日。
           </p>
           <label>
             <span>箱數</span>
@@ -301,23 +340,44 @@
             <header>
               <div>
                 <span>商品明細</span>
-                <small id="order-items-title">有商品明細的訂單，司機出車前須逐項點交。</small>
+                <small id="order-items-title">選填，供門市驗收時核對。</small>
               </div>
-              <button type="button" class="icon-action" title="新增商品" aria-label="新增商品" (click)="addOrderItem()">
+              <button type="button" class="icon-action" (click)="addOrderItem()" [disabled]="products().length === 0">
                 <mat-icon aria-hidden="true">add</mat-icon>
-                新增商品
+                新增明細
               </button>
             </header>
+            @if (productListState() === 'error') {
+              <div class="product-catalog-feedback" role="status">
+                <small>目前無法讀取商品清單。</small>
+                <button type="button" class="icon-action" (click)="loadProducts()">重新載入</button>
+              </div>
+            } @else if (productListState() === 'ready' && products().length === 0) {
+              <div class="product-catalog-feedback" role="status">
+                <small>商品主檔尚無商品。</small>
+                <button type="button" class="icon-action" (click)="openProductForm()">新增商品</button>
+              </div>
+            }
             <div class="order-item-list">
               @for (item of orderForm().items ?? []; track item.id ?? $index; let index = $index) {
                 <article>
                   <label>
                     <span>商品名稱</span>
-                    <input type="text" maxlength="100" [value]="item.itemName" (input)="updateOrderItemText(index, 'itemName', $event)" />
+                    <select class="order-product-select" (change)="selectOrderItemProduct(index, $event)">
+                      <option value="" disabled [selected]="!item.productId && !item.itemName">選擇商品</option>
+                      @if (item.itemName && (!item.productId || !productsById().has(item.productId))) {
+                        <option value="legacy" [selected]="true">{{ item.itemName }}</option>
+                      }
+                      @for (product of products(); track product.id) {
+                        <option [value]="product.id" [selected]="item.productId === product.id">
+                          {{ product.name }} · {{ product.code }}
+                        </option>
+                      }
+                    </select>
                   </label>
                   <label>
                     <span>商品代碼</span>
-                    <input type="text" maxlength="50" [value]="item.productCode" (input)="updateOrderItemText(index, 'productCode', $event)" />
+                    <input type="text" [value]="item.productCode ?? ''" readonly />
                   </label>
                   <label>
                     <span>數量</span>
@@ -325,18 +385,18 @@
                   </label>
                   <label>
                     <span>單位</span>
-                    <input type="text" maxlength="20" [value]="item.unit" (input)="updateOrderItemText(index, 'unit', $event)" />
+                    <input type="text" [value]="item.unit" readonly />
                   </label>
                   <label class="order-item-note">
                     <span>商品備註</span>
-                    <input type="text" maxlength="255" [value]="item.notes" (input)="updateOrderItemText(index, 'notes', $event)" />
+                    <input type="text" maxlength="255" [value]="item.notes ?? ''" (input)="updateOrderItemNotes(index, $event)" />
                   </label>
                   <button type="button" class="item-remove-button" title="移除此商品" aria-label="移除此商品" (click)="removeOrderItem(index)">
                     <mat-icon aria-hidden="true">close</mat-icon>
                   </button>
                 </article>
               } @empty {
-                <p>沒有商品明細的舊訂單可照原本的箱數方式點交；新增商品後，司機端會要求逐項核對。</p>
+                <p>尚未加入商品明細。</p>
               }
             </div>
           </section>
@@ -351,7 +411,7 @@
 
           <div class="modal-actions">
             <button type="button" class="button-secondary" (click)="closeForm()">取消</button>
-            <button type="submit" class="button-primary" [disabled]="isSaving()">
+            <button type="submit" class="button-primary" [disabled]="isSaving() || !selectedStoreIsEligible()">
               {{ isSaving() ? '儲存中...' : formMode === 'edit' ? '儲存修改' : '建立訂單' }}
             </button>
           </div>
@@ -520,6 +580,101 @@
             {{ isDeleting() ? '刪除中...' : '確定刪除' }}
           </button>
         </div>
+      </section>
+    </div>
+  }
+
+  @if (productManagerOpen()) {
+    <div class="modal-backdrop" (click)="closeProductManager()">
+      <section class="order-modal product-manager" role="dialog" aria-modal="true" aria-labelledby="product-manager-title"
+               (click)="$event.stopPropagation()" (keydown.escape)="closeProductManager()">
+        <header class="modal-header">
+          <h3 id="product-manager-title">管理商品</h3>
+          <button type="button" class="modal-close" aria-label="關閉" (click)="closeProductManager()" [disabled]="deletingProduct()">
+            <mat-icon aria-hidden="true">close</mat-icon>
+          </button>
+        </header>
+
+        @if (productDeleteTarget(); as product) {
+          <div class="product-delete-confirmation">
+            <h4>確定刪除「{{ product.name }}」？</h4>
+            <p>商品代碼 {{ product.code }} 會從新訂單的選單移除，既有訂單會保留原本的品項。</p>
+            @if (productDeleteError()) {
+              <p class="form-error" role="alert">{{ productDeleteError() }}</p>
+            }
+            <div class="modal-actions">
+              <button type="button" class="button-secondary" (click)="cancelProductDelete()" [disabled]="deletingProduct()">取消</button>
+              <button type="button" class="danger-button" (click)="confirmProductDelete()" [disabled]="deletingProduct()">
+                {{ deletingProduct() ? '刪除中…' : '確定刪除' }}
+              </button>
+            </div>
+          </div>
+        } @else if (productListState() === 'loading') {
+          <p class="product-manager-state" role="status">正在載入商品…</p>
+        } @else if (productListState() === 'error') {
+          <div class="product-manager-state product-catalog-feedback" role="status">
+            <p>目前無法讀取商品清單。</p>
+            <button type="button" class="icon-action" (click)="loadProducts()">重新載入</button>
+          </div>
+        } @else if (products().length === 0) {
+          <p class="product-manager-state" role="status">商品主檔尚無商品。</p>
+        } @else {
+          <ul class="product-manager-list">
+            @for (product of products(); track product.id) {
+              <li>
+                <div>
+                  <strong>{{ product.name }}</strong>
+                  <small>{{ product.code }} · {{ product.unit }}</small>
+                </div>
+                <button type="button" class="icon-action icon-action--danger"
+                        (click)="requestProductDelete(product)" [attr.aria-label]="'刪除商品 ' + product.name">
+                  <mat-icon aria-hidden="true">delete_outline</mat-icon>
+                  刪除
+                </button>
+              </li>
+            }
+          </ul>
+        }
+      </section>
+    </div>
+  }
+
+  @if (productFormOpen()) {
+    <div class="modal-backdrop" (click)="closeProductForm()">
+      <section class="order-modal product-modal" role="dialog" aria-modal="true" aria-labelledby="product-form-title"
+               (click)="$event.stopPropagation()" (keydown.escape)="closeProductForm()">
+        <header class="modal-header">
+          <h3 id="product-form-title">新增商品</h3>
+          <button type="button" class="modal-close" aria-label="關閉" (click)="closeProductForm()" [disabled]="savingProduct()">
+            <mat-icon aria-hidden="true">close</mat-icon>
+          </button>
+        </header>
+        <form class="order-form" (submit)="$event.preventDefault(); submitProduct()">
+          <label class="order-form__wide">
+            <span>商品名稱</span>
+            <input type="text" name="name" maxlength="100" required [value]="productForm().name"
+                   (input)="updateProductField('name', $event)" />
+          </label>
+          <label>
+            <span>商品代碼</span>
+            <input type="text" name="code" maxlength="50" required [value]="productForm().code"
+                   (input)="updateProductField('code', $event)" />
+          </label>
+          <label>
+            <span>單位</span>
+            <input type="text" name="unit" maxlength="20" required [value]="productForm().unit"
+                   (input)="updateProductField('unit', $event)" />
+          </label>
+          @if (productFormError()) {
+            <p class="form-error order-form__wide" role="alert">{{ productFormError() }}</p>
+          }
+          <div class="modal-actions order-form__wide">
+            <button type="button" class="button-secondary" (click)="closeProductForm()" [disabled]="savingProduct()">取消</button>
+            <button type="submit" class="button-primary" [disabled]="savingProduct()">
+              {{ savingProduct() ? '儲存中…' : '儲存商品' }}
+            </button>
+          </div>
+        </form>
       </section>
     </div>
   }

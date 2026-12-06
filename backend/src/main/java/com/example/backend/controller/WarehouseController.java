@@ -1,6 +1,8 @@
 package com.example.backend.controller;
 
 import com.example.backend.dto.request.WarehousesDTO;
+import com.example.backend.service.OrderDispatchEligibilityService;
+import com.example.backend.service.OrderDispatchEligibilityService.StoreOption;
 import com.example.backend.service.WarehousesService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -14,9 +16,12 @@ import java.util.List;
 public class WarehouseController {
 
     private final WarehousesService warehousesService;
+    private final OrderDispatchEligibilityService dispatchEligibilityService;
 
-    public WarehouseController(WarehousesService warehousesService) {
+    public WarehouseController(
+            WarehousesService warehousesService, OrderDispatchEligibilityService dispatchEligibilityService) {
         this.warehousesService = warehousesService;
+        this.dispatchEligibilityService = dispatchEligibilityService;
     }
 
     // GET /api/warehouses
@@ -29,6 +34,11 @@ public class WarehouseController {
     @GetMapping("/{id}")
     public ResponseEntity<WarehousesDTO> findById(@PathVariable Long id) {
         return ResponseEntity.ok(warehousesService.findById(id));
+    }
+
+    @GetMapping("/{id}/eligible-stores")
+    public List<StoreOption> findEligibleStores(@PathVariable Long id) {
+        return dispatchEligibilityService.findEligibleStores(id);
     }
 
     // POST /api/warehouses

@@ -29,7 +29,8 @@ class MaintenanceRouteProjectionTest {
         var returning = new OsrmRouteResponse.Route(); returning.setDistance(18000); returning.setDuration(1200);
         when(osrm.route(any(), any())).thenReturn(outward, returning);
         var service = new RoutePlanMetricsService(routes, orders, warehouses, stores, vehicles, mock(MileageLogsDAO.class), osrm,
-                mock(FuelPriceService.class), mock(GpsDistanceService.class), mock(GpsPingsDAO.class), mock(VehicleMaintenanceService.class), 10);
+                mock(FuelPriceService.class), mock(GpsDistanceService.class), mock(GpsPingsDAO.class),
+                mock(VehicleMaintenanceService.class), mock(DriverTasksService.class), 10);
         assertEquals(30.0, service.plannedKm(route));
         verify(osrm).route(aryEq(new double[]{120.3, 22.6}), aryEq(new double[]{120.4, 22.7}));
         verify(osrm).route(aryEq(new double[]{120.4, 22.7}), aryEq(new double[]{120.3, 22.6}));
@@ -58,7 +59,8 @@ class MaintenanceRouteProjectionTest {
         var returning = new OsrmRouteResponse.Route(); returning.setDistance(18000); returning.setDuration(1200);
         when(osrm.route(any(), any())).thenReturn(outward, returning);
         var service = new RoutePlanMetricsService(routes, orders, warehouses, stores, vehicles, mock(MileageLogsDAO.class), osrm,
-                mock(FuelPriceService.class), mock(GpsDistanceService.class), mock(GpsPingsDAO.class), maintenance, 10);
+                mock(FuelPriceService.class), mock(GpsDistanceService.class), mock(GpsPingsDAO.class), maintenance,
+                mock(DriverTasksService.class), 10);
         var result = service.getMetrics(1L);
         assertEquals("NO_TRIP_BOUNDARY", result.getMileageStatus());
         assertEquals(summary, result.getMaintenance()); assertEquals(30.0, result.getMaintenance().plannedKm());

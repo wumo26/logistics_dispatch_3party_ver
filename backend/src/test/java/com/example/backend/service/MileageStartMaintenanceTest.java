@@ -27,6 +27,7 @@ class MileageStartMaintenanceTest {
         PreTripInspectionService inspection = mock(PreTripInspectionService.class);
         MileageLogsService service = new MileageLogsService(mileage, drivers, routes,
                 mock(OrdersDAO.class), vehicles, attendance, mock(VehicleMileageSettlementService.class),
+                mock(GpsDistanceService.class),
                 mock(EmergencyLeaveRequestsDAO.class), mock(EmergencyLeaveService.class),
                 mock(WarehouseProximityService.class), mock(RouteLegMileageService.class),
                 mock(MileagePhotoStorageService.class), guard, inspection);

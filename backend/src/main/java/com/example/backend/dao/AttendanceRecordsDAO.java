@@ -22,6 +22,10 @@ public interface AttendanceRecordsDAO extends JpaRepository<AttendanceRecordsEnt
 
     boolean existsByDriverShiftId(Long driverShiftId);
 
+    @Query("select a.driverId from AttendanceRecordsEntity a where a.workDate = :workDate "
+            + "and a.clockInAt is not null and a.clockOutAt is null")
+    List<Long> findClockedInDriverIds(@Param("workDate") LocalDate workDate);
+
     boolean existsByDriverIdAndWorkDateBetweenAndLateExcusedTrue(
             Long driverId,
             LocalDate from,

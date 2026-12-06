@@ -9,6 +9,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -27,6 +29,8 @@ public class OrderDispatchEligibilityService {
     private final WarehousesDAO warehousesDAO;
     private final double maxDistanceMeters;
 
+    public record StoreOption(Long id, String storeCode, String name) {}
+
     public OrderDispatchEligibilityService(
             StoresDAO storesDAO,
             WarehousesDAO warehousesDAO,
@@ -44,42 +48,63 @@ public class OrderDispatchEligibilityService {
     public void assertEligible(Long storeId, Long warehouseId) {
         StoresEntity store = storesDAO.findById(storeId)
                 .orElseThrow(() -> new IllegalArgumentException("門市不存在，ID：" + storeId));
-        WarehousesEntity warehouse = warehousesDAO.findById(warehouseId)
+        assertEligible(store, findWarehouse(warehouseId));
+    }
+
+    public List<StoreOption> findEligibleStores(Long warehouseId) {
+        WarehousesEntity warehouse = findWarehouse(warehouseId);
+        return storesDAO.findAll().stream()
+                .filter(store -> ineligibilityReason(store, warehouse) == null)
+                .sorted(Comparator.comparing(StoresEntity::getStoreCode))
+                .map(store -> new StoreOption(store.getId(), store.getStoreCode(), store.getName()))
+                .toList();
+    }
+
+    private WarehousesEntity findWarehouse(Long warehouseId) {
+        return warehousesDAO.findById(warehouseId)
                 .orElseThrow(() -> new IllegalArgumentException("倉庫不存在，ID：" + warehouseId));
-        assertEligible(store, warehouse);
     }
 
     /** 供排車流程使用已經載入的實體，避免每張訂單再查一次資料庫。 */
     public void assertEligible(StoresEntity store, WarehousesEntity warehouse) {
+        String reason = ineligibilityReason(store, warehouse);
+        if (reason != null) {
+            throw new IllegalArgumentException(reason);
+        }
+    }
+
+    private String ineligibilityReason(StoresEntity store, WarehousesEntity warehouse) {
         if (store.getStatus() != StoreStatus.ACTIVE) {
-            throw new IllegalArgumentException("門市「" + store.getName() + "」目前未啟用，不能排程");
+            return "門市「" + store.getName() + "」目前未啟用，不能排程";
         }
         if (!Boolean.TRUE.equals(warehouse.getIsActive())) {
-            throw new IllegalArgumentException("倉庫「" + warehouse.getName() + "」目前未啟用，不能排程");
+            return "倉庫「" + warehouse.getName() + "」目前未啟用，不能排程";
         }
-        assertValidCoordinates("門市「" + store.getName() + "」", store.getLat(), store.getLng());
-        assertValidCoordinates("倉庫「" + warehouse.getName() + "」", warehouse.getLat(), warehouse.getLng());
+        if (!hasValidCoordinates(store.getLat(), store.getLng())) {
+            return "門市「" + store.getName() + "」缺少有效經緯度，不能排程";
+        }
+        if (!hasValidCoordinates(warehouse.getLat(), warehouse.getLng())) {
+            return "倉庫「" + warehouse.getName() + "」缺少有效經緯度，不能排程";
+        }
 
-        double distanceMeters = haversineMeters(
-                warehouse.getLat(), warehouse.getLng(), store.getLat(), store.getLng());
+        double distanceMeters = distanceMeters(store, warehouse);
         if (distanceMeters > maxDistanceMeters) {
-            throw new IllegalArgumentException(String.format(
+            return String.format(
                     Locale.ROOT,
                     "門市「%s」距離倉庫「%s」約 %.1f 公里，超過可排程上限 %.1f 公里",
                     store.getName(), warehouse.getName(), distanceMeters / 1_000.0,
-                    maxDistanceMeters / 1_000.0));
+                    maxDistanceMeters / 1_000.0);
         }
+        return null;
     }
 
     double distanceMeters(StoresEntity store, WarehousesEntity warehouse) {
         return haversineMeters(warehouse.getLat(), warehouse.getLng(), store.getLat(), store.getLng());
     }
 
-    private void assertValidCoordinates(String label, Double lat, Double lng) {
-        if (lat == null || lng == null || !Double.isFinite(lat) || !Double.isFinite(lng)
-                || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-            throw new IllegalArgumentException(label + "缺少有效經緯度，不能排程");
-        }
+    private boolean hasValidCoordinates(Double lat, Double lng) {
+        return lat != null && lng != null && Double.isFinite(lat) && Double.isFinite(lng)
+                && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
     }
 
     private double haversineMeters(double lat1, double lng1, double lat2, double lng2) {

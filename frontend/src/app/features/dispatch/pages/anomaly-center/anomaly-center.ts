@@ -7,7 +7,7 @@ import {
   ExceptionType,
 } from '../../../../core/services/dispatch-api.models';
 
-type ExceptionFilter = 'ALL' | 'NO_SIGNATURE' | 'GOODS_ISSUE';
+type ExceptionFilter = 'ALL' | 'NO_SIGNATURE' | 'UNSETTLED_ORDER' | 'GOODS_ISSUE';
 
 @Component({
   selector: 'app-anomaly-center',
@@ -21,6 +21,7 @@ export class AnomalyCenter implements OnInit {
   readonly filters: { key: ExceptionFilter; label: string }[] = [
     { key: 'ALL', label: '全部' },
     { key: 'NO_SIGNATURE', label: '無人簽收' },
+    { key: 'UNSETTLED_ORDER', label: this.exceptionTypeLabel('UNSETTLED_ORDER') },
     { key: 'GOODS_ISSUE', label: '貨況異常' },
   ];
   readonly incidents = signal<ExceptionCaseDto[]>([]);
@@ -39,10 +40,7 @@ export class AnomalyCenter implements OnInit {
       if (filter === 'ALL') {
         return true;
       }
-      if (filter === 'NO_SIGNATURE') {
-        return incident.type === 'NO_SIGNATURE';
-      }
-      return this.isGoodsIssue(incident.type);
+      return filter === 'GOODS_ISSUE' ? this.isGoodsIssue(incident.type) : incident.type === filter;
     });
   });
   readonly selectedIncident = computed(() => {
@@ -79,11 +77,12 @@ export class AnomalyCenter implements OnInit {
 
   protected selectIncident(incidentId: number): void {
     this.selectedIncidentId.set(incidentId);
-    this.actionMessage.set('確認後，後續訂單會送入待排車。');
+    this.actionMessage.set('');
   }
 
   protected openConfirmDialog(): void {
-    if (this.selectedIncident() && !this.confirming()) {
+    const incident = this.selectedIncident();
+    if (incident && incident.type !== 'NO_SIGNATURE' && !this.confirming()) {
       this.confirmDialogOpen.set(true);
     }
   }
@@ -96,19 +95,25 @@ export class AnomalyCenter implements OnInit {
 
   protected confirmSelected(): void {
     const incident = this.selectedIncident();
-    if (!incident || this.confirming()) {
+    if (!incident || incident.type === 'NO_SIGNATURE' || this.confirming()) {
       return;
     }
 
     this.confirming.set(true);
     this.errorMessage.set('');
     this.api.confirmExceptionCase(incident.id).subscribe({
-      next: () => {
+      next: (result) => {
         this.incidents.update((incidents) => incidents.filter((item) => item.id !== incident.id));
         this.selectedIncidentId.set(null);
         this.syncSelection();
         this.confirmDialogOpen.set(false);
-        this.actionMessage.set('已確認異常，後續訂單已送入待排車。');
+        if (result.type === 'UNSETTLED_ORDER' && result.followUpOrderNumber && result.followUpDeliveryDate) {
+          this.actionMessage.set(`補送單 ${result.followUpOrderNumber} 已進入 ${result.followUpDeliveryDate} 的待排車。`);
+        } else {
+          this.actionMessage.set(result.followUpOrderId == null
+            ? '已確認門市驗收差異，案件已結案。'
+            : '已確認異常，後續訂單已送入待排車。');
+        }
         this.confirming.set(false);
       },
       error: (error: unknown) => {
@@ -127,7 +132,13 @@ export class AnomalyCenter implements OnInit {
       DRIVER_REPORT: '司機回報',
       PHONE_HANDLED: '電話補登',
       LOADING_MISMATCH: '點交不符',
+      UNSETTLED_ORDER: '配送未達',
     }[type];
+  }
+
+  protected incidentStatusLabel(type: ExceptionType): string {
+    if (type === 'UNSETTLED_ORDER') return '原單已自動結單';
+    return type === 'NO_SIGNATURE' ? '待自動重送' : '待確認';
   }
 
   protected severityClass(type: ExceptionType): 'critical' | 'attention' {
@@ -199,7 +210,7 @@ export class AnomalyCenter implements OnInit {
     this.selectedIncidentId.set(this.filteredIncidents()[0]?.id ?? null);
   }
 
-  private isGoodsIssue(type: ExceptionType): boolean {
+  protected isGoodsIssue(type: ExceptionType): boolean {
     return type === 'SHORTAGE' || type === 'DAMAGE' || type === 'SHORTAGE_AND_DAMAGE';
   }
 

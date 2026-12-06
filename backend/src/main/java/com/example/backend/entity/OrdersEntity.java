@@ -26,6 +26,10 @@ public class OrdersEntity {
     @Column(nullable = false, unique = true, length = 30)
     private String orderNumber;
 
+    /** 無人簽收補送沿用對外單號；各次配送仍有獨立的資料列及唯一內部編號。 */
+    @Column(length = 30)
+    private String displayOrderNumber;
+
     @Column(nullable = false)
     private Long storeId;
 
@@ -149,6 +153,14 @@ public class OrdersEntity {
 
     public void setOrderNumber(String orderNumber) {
         this.orderNumber = orderNumber;
+    }
+
+    public String getDisplayOrderNumber() {
+        return displayOrderNumber == null ? orderNumber : displayOrderNumber;
+    }
+
+    public void setDisplayOrderNumber(String displayOrderNumber) {
+        this.displayOrderNumber = displayOrderNumber;
     }
 
     public Long getStoreId() {

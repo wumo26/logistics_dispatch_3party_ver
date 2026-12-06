@@ -1,6 +1,7 @@
 package com.example.backend.dao;
 
 import com.example.backend.constants.LeaveRequestStatus;
+import com.example.backend.constants.LeaveRequestMode;
 import com.example.backend.constants.LeaveSubmissionSource;
 import com.example.backend.entity.DriverLeaveRequestsEntity;
 import jakarta.persistence.LockModeType;
@@ -10,6 +11,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.LocalDate;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -23,6 +25,8 @@ public interface DriverLeaveRequestsDAO extends JpaRepository<DriverLeaveRequest
     List<DriverLeaveRequestsEntity> findByBatchIdOrderByWorkDateAsc(String batchId);
     boolean existsByDriverIdAndWorkDateAndStatus(
             Long driverId, LocalDate workDate, LeaveRequestStatus status);
+    boolean existsByDriverShiftIdAndRequestModeAndStatus(
+            Long driverShiftId, LeaveRequestMode mode, LeaveRequestStatus status);
     boolean existsByDriverShiftIdAndSubmissionSource(
             Long driverShiftId, LeaveSubmissionSource submissionSource);
 
@@ -42,4 +46,30 @@ public interface DriverLeaveRequestsDAO extends JpaRepository<DriverLeaveRequest
     @Query("select request from DriverLeaveRequestsEntity request "
             + "where request.batchId = :batchId order by request.workDate asc")
     List<DriverLeaveRequestsEntity> findBatchForUpdate(@Param("batchId") String batchId);
+
+    @Query("select distinct request.driverId from DriverLeaveRequestsEntity request where request.batchId = :batchId")
+    Optional<Long> findDriverIdForBatch(@Param("batchId") String batchId);
+
+    @Query("""
+            select request from DriverLeaveRequestsEntity request
+            where request.driverShiftId in :shiftIds and request.fullDay = false
+              and request.requestMode = com.example.backend.constants.LeaveRequestMode.PREPLANNED
+              and request.status = com.example.backend.constants.LeaveRequestStatus.APPROVED
+            order by request.driverShiftId, request.leaveStart
+            """)
+    List<DriverLeaveRequestsEntity> findApprovedPlannedPartials(@Param("shiftIds") Collection<Long> shiftIds);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            select request from DriverLeaveRequestsEntity request
+            where request.driverId in :drivers and request.workDate between :firstDay and :lastDay
+              and request.driverShiftId is null
+              and request.requestMode = com.example.backend.constants.LeaveRequestMode.PREPLANNED
+              and request.status in (com.example.backend.constants.LeaveRequestStatus.PENDING,
+                                     com.example.backend.constants.LeaveRequestStatus.APPROVED)
+            order by request.driverId, request.workDate
+            """)
+    List<DriverLeaveRequestsEntity> findUnlinkedPlannedLeavesForUpdate(
+            @Param("drivers") Collection<Long> drivers, @Param("firstDay") LocalDate firstDay,
+            @Param("lastDay") LocalDate lastDay);
 }

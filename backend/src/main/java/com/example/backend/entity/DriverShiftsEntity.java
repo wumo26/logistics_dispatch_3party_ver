@@ -50,6 +50,19 @@ public class DriverShiftsEntity {
     @Column(name = "change_reason", length = 255)
     private String changeReason;
 
+    @Column(nullable = false)
+    private boolean draftOnly;
+
+    @Enumerated(EnumType.STRING)
+    @Column(length = 20)
+    private ShiftType draftShiftType;
+
+    private LocalTime draftWorkStart;
+    private LocalTime draftWorkEnd;
+
+    @Column(length = 255)
+    private String draftChangeReason;
+
     @Column(name = "last_modified_at", nullable = false)
     private LocalDateTime lastModifiedAt;
 
@@ -126,6 +139,51 @@ public class DriverShiftsEntity {
 
     public void setChangeReason(String changeReason) {
         this.changeReason = changeReason;
+    }
+
+    public record Assignment(ShiftType type, LocalTime start, LocalTime end, String reason) {}
+
+    public boolean isDraftOnly() {
+        return draftOnly;
+    }
+
+    public void setDraftOnly(boolean draftOnly) {
+        this.draftOnly = draftOnly;
+    }
+
+    public ShiftType getDraftShiftType() {
+        return draftShiftType;
+    }
+
+    public Assignment assignment(boolean preferDraft) {
+        return preferDraft && draftShiftType != null
+                ? new Assignment(draftShiftType, draftWorkStart, draftWorkEnd, draftChangeReason)
+                : new Assignment(shiftType, workStart, workEnd, changeReason);
+    }
+
+    public void setAssignment(Assignment assignment, boolean draft) {
+        if (draft) {
+            draftShiftType = assignment.type();
+            draftWorkStart = assignment.start();
+            draftWorkEnd = assignment.end();
+            draftChangeReason = assignment.reason();
+        } else {
+            shiftType = assignment.type();
+            workStart = assignment.start();
+            workEnd = assignment.end();
+            changeReason = assignment.reason();
+        }
+    }
+
+    public void finishRevision(boolean publish) {
+        if (publish) {
+            setAssignment(assignment(true), false);
+            draftOnly = false;
+        }
+        draftShiftType = null;
+        draftWorkStart = null;
+        draftWorkEnd = null;
+        draftChangeReason = null;
     }
 
     public LocalDateTime getLastModifiedAt() {

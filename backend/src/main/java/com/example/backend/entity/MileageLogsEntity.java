@@ -6,7 +6,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 
 /**
- * 里程紀錄。司機出車與收工各填一次里程表讀數。
+ * 里程紀錄。出車保存車輛累計，收車依 GPS 結算。
  * 實際 GPS 里程由該趟相鄰 GPS 點的 OSRM 道路距離累加。
  * startOdometer、endOdometer 保留既有人工里程表紀錄用途。
  * 實際工時 = endTime - startTime
@@ -44,6 +44,14 @@ public class MileageLogsEntity {
 
     @Column
     private Integer endOdometer;
+
+    /** 出車時車輛已結算的 GPS 累計公里數。 */
+    @Column(name = "gps_start_odometer_km")
+    private Double gpsStartOdometerKm;
+
+    /** 出車時的累計公里數加本趟 GPS 里程，尚未結算時為空。 */
+    @Column(name = "gps_end_odometer_km")
+    private Double gpsEndOdometerKm;
 
     /** 儀表板收車讀數減去出車讀數的實際里程。 */
     @Column
@@ -133,6 +141,22 @@ public class MileageLogsEntity {
 
     public void setEndOdometer(Integer endOdometer) {
         this.endOdometer = endOdometer;
+    }
+
+    public Double getGpsStartOdometerKm() {
+        return gpsStartOdometerKm;
+    }
+
+    public void setGpsStartOdometerKm(Double gpsStartOdometerKm) {
+        this.gpsStartOdometerKm = gpsStartOdometerKm;
+    }
+
+    public Double getGpsEndOdometerKm() {
+        return gpsEndOdometerKm;
+    }
+
+    public void setGpsEndOdometerKm(Double gpsEndOdometerKm) {
+        this.gpsEndOdometerKm = gpsEndOdometerKm;
     }
 
     public Integer getActualDistanceKm() {

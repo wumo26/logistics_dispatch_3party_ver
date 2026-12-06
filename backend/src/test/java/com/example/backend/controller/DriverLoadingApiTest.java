@@ -34,6 +34,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -149,13 +150,16 @@ class DriverLoadingApiTest {
     }
 
     @Test
-    void 沒點交直接抵達_回400() throws Exception {
+    void 直接抵達不需要倉庫點交() throws Exception {
         mockMvc.perform(post("/api/driver/arrive")
                         .header("Authorization", bearer(driverId, AuthService.ROLE_DRIVER))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"orderId\": " + secondOrderId + "}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value(containsString("只有已點交的訂單可以登記抵達")));
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.orderStatus").value("IN_DELIVERY"));
+
+        assertNull(jdbcTemplate.queryForMap("SELECT loaded_at FROM orders WHERE id = ?", secondOrderId)
+                .get("loaded_at"));
     }
 
     @Test

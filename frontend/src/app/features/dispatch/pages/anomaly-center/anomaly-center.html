@@ -2,8 +2,8 @@
   <section class="page-intro" aria-label="異常中心">
     <div>
       <p class="page-eyebrow">異常管理</p>
-      <h2>配送異常待確認</h2>
-      <p>異常發生當天只留存紀錄；隔日 06:00 後才會列入主管待確認清單。</p>
+      <h2>配送異常</h2>
+      <p>配送未達的原單會自動結單，補送單使用新單號。無人簽收於隔日 06:00 沿用原單號回到待排車。</p>
     </div>
     <div class="intro-actions">
       <p class="updated-at">上次讀取：{{ formatRefreshTime(lastLoadedAt()) }}</p>
@@ -27,16 +27,16 @@
     <p class="feedback is-success"><mat-icon aria-hidden="true">check_circle</mat-icon>{{ actionMessage() }}</p>
   }
 
-  <section class="anomaly-summary" aria-label="到期異常摘要">
+  <section class="anomaly-summary" aria-label="待處理異常摘要">
     <article class="summary-card tone-critical">
-      <p>待主管確認</p>
+      <p>待處理異常</p>
       <strong>{{ summary().total }}<span>筆</span></strong>
-      <span>已到隔日確認時間</span>
+      <span>包含排程自動重送</span>
     </article>
     <article class="summary-card tone-warning">
       <p>無人簽收</p>
       <strong>{{ summary().noSignature }}<span>筆</span></strong>
-      <span>等待主管重新確認配送</span>
+      <span>隔日 06:00 自動重送</span>
     </article>
     <article class="summary-card tone-critical">
       <p>貨況異常</p>
@@ -50,12 +50,12 @@
     </article>
   </section>
 
-  <section class="anomaly-workspace" aria-label="到期異常提醒">
+  <section class="anomaly-workspace" aria-label="配送異常提醒">
     <section class="incident-list-panel" aria-labelledby="incident-list-title">
       <header class="list-header">
         <div>
-          <p class="section-eyebrow">待確認清單</p>
-          <h3 id="incident-list-title">到期配送異常</h3>
+          <p class="section-eyebrow">待處理清單</p>
+          <h3 id="incident-list-title">配送異常案件</h3>
         </div>
         <span>{{ filteredIncidents().length }} 筆顯示中</span>
       </header>
@@ -77,12 +77,12 @@
       </div>
 
       @if (loading()) {
-        <p class="empty-state">正在讀取到期異常提醒...</p>
+        <p class="empty-state">正在讀取配送異常…</p>
       } @else if (errorMessage()) {
         <p class="empty-state">提醒資料暫時無法讀取，請使用右上角重新整理。</p>
       } @else if (filteredIncidents().length === 0) {
         <p class="empty-state">
-          目前沒有到期提醒。當天建立的異常會在隔日 06:00 後才進入這裡。
+          目前沒有待處理的配送異常。
         </p>
       } @else {
         <div class="incident-list">
@@ -98,7 +98,7 @@
                 <span class="incident-line">
                   <strong>{{ exceptionTypeLabel(incident.type) }}</strong>
                   <span class="severity-label" [class]="'severity-' + severityClass(incident.type)">
-                    待確認
+                    {{ incidentStatusLabel(incident.type) }}
                   </span>
                 </span>
                 <span>來源訂單：{{ incident.sourceOrderNumber ?? '--' }}</span>
@@ -122,7 +122,9 @@
             <h3 id="incident-detail-title">{{ exceptionTypeLabel(incident.type) }}</h3>
             <span>異常 #{{ incident.id }}</span>
           </div>
-          <span class="detail-status" [class]="'severity-' + severityClass(incident.type)">待確認</span>
+          <span class="detail-status" [class]="'severity-' + severityClass(incident.type)">
+            {{ incidentStatusLabel(incident.type) }}
+          </span>
         </header>
 
         <dl class="incident-facts">
@@ -150,6 +152,10 @@
             <dt>送審時間</dt>
             <dd>{{ formatDateTime(incident.queuedAt) }}</dd>
           </div>
+          <div>
+            <dt>原指派司機</dt>
+            <dd>{{ incident.assignedDriverId == null ? '--' : '#' + incident.assignedDriverId }}</dd>
+          </div>
         </dl>
 
         <section class="detail-block">
@@ -158,18 +164,33 @@
         </section>
 
         <section class="detail-block recommendation-block">
-          <p>確認後處理</p>
-          <span>後續訂單會轉為待排車；若今日路線已發布，會安排到下一個可配送日。</span>
+          @if (incident.type === 'NO_SIGNATURE') {
+            <p>預定自動重送</p>
+            <span>{{ formatDateTime(incident.reviewAvailableAt) }} 沿用原單號回到待排車。</span>
+          } @else if (incident.type === 'UNSETTLED_ORDER') {
+            <p>補送單待主管確認</p>
+            <span>確認後，新單號直接進入待排車。若該倉當日路線已發布，會順延至下一個可排車日。</span>
+          } @else if (isGoodsIssue(incident.type) && incident.followUpOrderId == null) {
+            <p>門市驗收紀錄</p>
+            <span>門市未要求補送，確認後會保留異常紀錄並結案。</span>
+          } @else {
+            <p>確認後處理</p>
+            <span>後續訂單會轉為待排車；若今日路線已發布，會安排到下一個可配送日。</span>
+          }
         </section>
 
-        <p class="action-message">確認前請核對來源訂單與待補送數量。</p>
+        @if (incident.type !== 'NO_SIGNATURE' && (!isGoodsIssue(incident.type) || incident.followUpOrderId != null)) {
+          <p class="action-message">確認前請核對來源訂單與待補送數量。</p>
+        }
         <div class="detail-actions">
           <button type="button" class="button-secondary" (click)="refresh()" [disabled]="confirming()">
             重新整理
           </button>
-          <button type="button" class="button-primary" (click)="openConfirmDialog()" [disabled]="confirming()">
-            確認並待排車
-          </button>
+          @if (incident.type !== 'NO_SIGNATURE') {
+            <button type="button" class="button-primary" (click)="openConfirmDialog()" [disabled]="confirming()">
+              {{ isGoodsIssue(incident.type) && incident.followUpOrderId == null ? '確認結案' : '確認並待排車' }}
+            </button>
+          }
         </div>
       } @else {
         <p class="empty-state">選取一筆到期異常後，可查看明細並確認送入待排車。</p>
@@ -193,14 +214,20 @@
               <h3 id="confirm-exception-title">{{ exceptionTypeLabel(incident.type) }}</h3>
             </div>
             <p class="confirmation-copy">
-              確認後，後續訂單會送入待排車，異常案件會結案。來源訂單：{{ incident.sourceOrderNumber ?? '--' }}。
+              @if (isGoodsIssue(incident.type) && incident.followUpOrderId == null) {
+                確認後會保留門市驗收紀錄並結案。
+              } @else {
+                確認後，後續訂單會送入待排車，異常案件會結案。
+              }
+              來源訂單：{{ incident.sourceOrderNumber ?? '--' }}。
             </p>
             <div class="detail-actions">
               <button type="button" class="button-secondary" (click)="closeConfirmDialog()" [disabled]="confirming()">
                 取消
               </button>
               <button type="submit" class="button-primary" [disabled]="confirming()">
-                {{ confirming() ? '確認中...' : '確認送入待排車' }}
+                {{ confirming() ? '確認中...' :
+                  isGoodsIssue(incident.type) && incident.followUpOrderId == null ? '確認結案' : '確認送入待排車' }}
               </button>
             </div>
           </form>

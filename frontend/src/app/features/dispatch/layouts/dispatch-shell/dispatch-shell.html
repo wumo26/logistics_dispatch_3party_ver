@@ -241,19 +241,6 @@
 
   <aside class="dispatch-sidebar">
     <mat-nav-list class="sidebar-nav" aria-label="物流後台主選單">
-      <p class="nav-group-title">調度作業</p>
-
-      <a
-        mat-list-item
-        class="nav-item"
-        routerLink="/dispatch/dashboard"
-        routerLinkActive="is-active"
-        [routerLinkActiveOptions]="{ exact: true }"
-      >
-        <mat-icon matListItemIcon aria-hidden="true">account_tree</mat-icon>
-        <span>今日調度</span>
-      </a>
-
       <p class="nav-group-title">資源準備</p>
 
       <a
@@ -275,17 +262,28 @@
 
       <p class="nav-group-title">配送管理</p>
 
+      <a mat-list-item class="nav-item" routerLink="/dispatch/anomalies" routerLinkActive="is-active">
+        <mat-icon matListItemIcon aria-hidden="true">warning_amber</mat-icon>
+        <span>異常中心</span>
+      </a>
+
       <a mat-list-item class="nav-item" routerLink="/dispatch/orders" routerLinkActive="is-active">
         <mat-icon matListItemIcon aria-hidden="true">fact_check</mat-icon>
         <span>訂單審核</span>
       </a>
 
-      <p class="nav-group-title">追蹤與分析</p>
-
-      <a mat-list-item class="nav-item" routerLink="/dispatch/anomalies" routerLinkActive="is-active">
-        <mat-icon matListItemIcon aria-hidden="true">warning_amber</mat-icon>
-        <span>異常中心</span>
+      <a
+        mat-list-item
+        class="nav-item"
+        routerLink="/dispatch/dashboard"
+        routerLinkActive="is-active"
+        [routerLinkActiveOptions]="{ exact: true }"
+      >
+        <mat-icon matListItemIcon aria-hidden="true">account_tree</mat-icon>
+        <span>今日調度</span>
       </a>
+
+      <p class="nav-group-title">追蹤與分析</p>
 
       <a mat-list-item class="nav-item" routerLink="/dispatch/reports" routerLinkActive="is-active">
         <mat-icon matListItemIcon aria-hidden="true">bar_chart</mat-icon>

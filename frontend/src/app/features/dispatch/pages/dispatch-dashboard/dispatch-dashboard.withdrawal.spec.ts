@@ -1,16 +1,16 @@
 import {Component} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {HttpErrorResponse} from '@angular/common/http';
-import {of, Subject, throwError} from 'rxjs';
+import {Observable, of, Subject, throwError} from 'rxjs';
 import {DispatchDashboard} from './dispatch-dashboard';
 import {LiveFleetMap} from '../../components/live-fleet-map/live-fleet-map';
 import {DispatchApiService} from '../../../../core/services/dispatch-api.service';
 import {DriverChatSocketService} from '../../../../core/services/driver-chat-socket.service';
-import {DispatchBoardPushDto, DispatchDayDto, DispatchDayStatus, DispatchResultDto, GpsPingDto, OrderDto} from '../../../../core/services/dispatch-api.models';
+import {DispatchBoardPushDto, DispatchDayDto, DispatchDayStatus, DispatchResultDto, GpsPingDto, OrderDto, RouteMetricsDto} from '../../../../core/services/dispatch-api.models';
 
 @Component({
   selector: 'app-live-fleet-map', template: '',
-  inputs: ['warehousePoint', 'storePoints', 'showPoints', 'driverPoints', 'showDriverPoints', 'routeLines', 'showRouteLines', 'resizable'],
+  inputs: ['warehousePoint', 'storePoints', 'showPoints', 'driverPoints', 'showDriverPoints', 'routeLines', 'showRouteLines', 'cameraStorageKey', 'cameraWarehouseId', 'resizable'],
 })
 class WithdrawalTestMap {}
 
@@ -29,6 +29,16 @@ function board(status: 'DRAFT' | 'PUBLISHED'): DispatchResultDto {
   };
 }
 
+function metrics(overrides: Partial<RouteMetricsDto>): RouteMetricsDto {
+  return {
+    routeId: 1, date: workDate, plannedKm: null, plannedDriveMinutes: null, plannedTotalMinutes: null,
+    plannedFuelLiters: null, plannedFuelCost: null, gpsEstimatedKm: null,
+    gpsEstimatedFuelLiters: null, gpsEstimatedFuelCost: null,
+    remainingKm: null, remainingDriveMinutes: null, estimatedNextArrivalAt: null,
+    estimatedReturnAt: null, mileageStatus: null, fuelStatus: null, ...overrides,
+  };
+}
+
 describe('原版看板撤回發布入口', () => {
   let fixture: ComponentFixture<DispatchDashboard>;
   let page: DispatchDashboard;
@@ -42,16 +52,17 @@ describe('原版看板撤回發布入口', () => {
       getStores: vi.fn(() => of([])), getVehicles: vi.fn(() => of([{id: 1, warehouseId: 1, plateNumber: 'CAR-TEST', capacity: 100, status: 'AVAILABLE'}])),
       getDrivers: vi.fn(() => of([{id: 1, warehouseId: 1, account: 'TEST', name: '測試司機', isActive: true}])),
       getWarehouses: vi.fn(() => of([warehouse])), getTemplates: vi.fn(() => of([])),
-      getDispatchBoard: vi.fn(() => of(board('PUBLISHED'))), getRouteMetrics: vi.fn(() => of(null)), getLiveFleet: vi.fn(() => of<GpsPingDto[]>([])),
+      getDispatchBoard: vi.fn(() => of(board('PUBLISHED'))),
+      getRouteMetrics: vi.fn<() => Observable<RouteMetricsDto | null>>(() => of(null)), getLiveFleet: vi.fn(() => of<GpsPingDto[]>([])),
       getDispatchDays: vi.fn(() => of<DispatchDayDto[]>([{date: workDate, status: 'PUBLISHED', published: true, orderCount: 1, pendingConfirmCount: 0, unassignedCount: 0, finishedCount: 0}])),
-      getScheduleMonth: vi.fn(() => of({id: 1, status: 'PUBLISHED'})),
-      getScheduleMonthShifts: vi.fn(() => of([{id: 1, driverId: 1, workDate: workDate, shiftType: 'WORK'}])),
+      getDispatchShifts: vi.fn(() => of([{driverId: 1, shiftType: 'WORK', clockedIn: true}])),
       publishDispatch: vi.fn(() => of([board('PUBLISHED')])), withdrawDispatch: vi.fn(() => of([board('DRAFT')])),
       reassignDispatch: vi.fn(() => of(board('DRAFT'))),
     };
   }
 
   beforeEach(() => {
+    localStorage.removeItem('dispatch-dashboard-map-preferences');
     vi.useFakeTimers();
     api = createApi();
     boardPushes = new Subject<DispatchBoardPushDto>();
@@ -73,6 +84,7 @@ describe('原版看板撤回發布入口', () => {
   afterEach(() => {
     fixture.destroy();
     vi.useRealTimers();
+    localStorage.removeItem('dispatch-dashboard-map-preferences');
   });
 
   function recalledDay(status: DispatchDayStatus = 'IN_PROGRESS'): void {
@@ -145,6 +157,168 @@ describe('原版看板撤回發布入口', () => {
     expect(page.published()).toBe(false);
     expect(page.routes()[0].hasLockedStops).toBe(true);
     expect(page.mapDrivers()[0]).toMatchObject({id: 1, detail: '訂單 ORDER-TEST', lat: 22.61, lng: 120.31});
+  });
+
+  it('explains missing or temporarily unavailable GPS and clears the status on recovery', () => {
+    const status = () => fixture.nativeElement.querySelector('.map-gps-status')?.textContent;
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+    expect(status()).toContain('沒有有效的司機定位');
+
+    api.getLiveFleet.mockReturnValue(throwError(() => new HttpErrorResponse({status: 503})));
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+    expect(status()).toContain('正在重試');
+
+    api.getLiveFleet.mockReturnValue(of([
+      {id: 1, driverId: 1, lat: 22.61, lng: 120.31, timestamp: new Date().toISOString()},
+    ]));
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+    expect(status()).toBeUndefined();
+    expect(page.mapDrivers()).toHaveLength(1);
+  });
+
+  it('shows live GPS for on-duty drivers after delivery and without an assigned route', () => {
+    const completed = board('PUBLISHED');
+    completed.routes[0].stops[0].orderStatus = 'COMPLETED';
+    api.getDispatchBoard.mockReturnValue(of(completed));
+    api.getLiveFleet.mockReturnValue(of([
+      {id: 10, driverId: 1, lat: 22.61, lng: 120.31, timestamp: new Date().toISOString()},
+      {id: 20, driverId: 2, lat: 22.62, lng: 120.32, timestamp: new Date().toISOString()},
+    ]));
+    expect(page.showDriverPoints()).toBe(true);
+    push();
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+
+    expect(page.routes()[0].cards[0].orderStatus).toBe('COMPLETED');
+    expect(page.mapDrivers()).toEqual([
+      {id: 1, label: '測試司機', detail: '0 分鐘前回報', lat: 22.61, lng: 120.31},
+      {id: 2, label: '司機 #2', detail: '0 分鐘前回報', lat: 22.62, lng: 120.32},
+    ]);
+  });
+
+  it('remembers the selected warehouse and map layers when the dashboard is reopened', () => {
+    const secondWarehouse = {...warehouse, id: 2, name: '高雄測試倉'};
+    api.getWarehouses.mockReturnValue(of([warehouse, secondWarehouse]));
+    const select = document.createElement('select');
+    select.add(new Option(secondWarehouse.name, '2'));
+    select.onchange = event => page.onWarehouseChange(event);
+    select.dispatchEvent(new Event('change'));
+    page.toggleDriverPoints(false);
+    page.toggleMapPoints(false);
+    expect(page.showRouteLines()).toBe(true);
+    page.toggleRouteLines(false);
+
+    fixture.destroy();
+    fixture = TestBed.createComponent(DispatchDashboard);
+    page = fixture.componentInstance;
+    fixture.detectChanges();
+
+    expect(page.warehouseId()).toBe(2);
+    expect(page.showDriverPoints()).toBe(false);
+    expect(page.showMapPoints()).toBe(false);
+    expect(page.showRouteLines()).toBe(false);
+  });
+
+  it('draws the current GPS road to the next store and removes it when delivered', () => {
+    const path: [number, number][] = [[22.61, 120.31], [22.61, 120.3], [22.6, 120.3]];
+    api.getRouteMetrics.mockReturnValue(of(metrics({nextOrderId: 1, nextStoreId: 1, nextStopPath: path})));
+    api.getLiveFleet.mockReturnValue(of([
+      {id: 1, driverId: 1, lat: 22.61, lng: 120.31, timestamp: new Date().toISOString()},
+    ]));
+    page.toggleRouteLines(true);
+    push();
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+    expect(page.routeLines()).toEqual([{id: 1, label: '測試司機 · 預計下一站 測試店', points: path}]);
+    expect(page.mapDrivers()[0].details).toContain('預計下一站 測試店');
+
+    const completed = board('PUBLISHED');
+    completed.routes[0].stops[0].orderStatus = 'COMPLETED';
+    api.getDispatchBoard.mockReturnValue(of(completed));
+    push();
+    expect(page.routeLines()).toEqual([]);
+    expect(page.mapDrivers()).not.toHaveLength(0);
+  });
+
+  it('draws the return road after delivery and clears it when the vehicle checks in', () => {
+    const path: [number, number][] = [[22.61, 120.31], [warehouse.lat, warehouse.lng]];
+    const completed = board('PUBLISHED');
+    completed.routes[0].stops[0].orderStatus = 'COMPLETED';
+    api.getDispatchBoard.mockReturnValue(of(completed));
+    api.getRouteMetrics.mockReturnValue(of(metrics({
+      returnToWarehousePath: path, returnWarehouseId: warehouse.id, returnWarehouseName: warehouse.name,
+    })));
+    api.getLiveFleet.mockReturnValue(of([
+      {id: 1, driverId: 1, lat: 22.61, lng: 120.31, timestamp: new Date().toISOString()},
+    ]));
+    push();
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+    expect(page.routeLines()).toEqual([{id: 1, label: '測試司機 · 返回 測試倉', points: path}]);
+    expect(page.mapDrivers()[0].detail).toBe('返回 測試倉');
+
+    api.getRouteMetrics.mockReturnValue(of(metrics({})));
+    vi.advanceTimersByTime(30_000);
+    fixture.detectChanges();
+    expect(page.routeLines()).toEqual([]);
+    expect(page.mapDrivers()[0].detail).not.toContain('返回');
+  });
+
+  it('keeps eligible zero-stop draft routes trackable only with current GPS and the route layer on', () => {
+    const path: [number, number][] = [[22.61, 120.31], [warehouse.lat, warehouse.lng]];
+    const withdrawn = board('DRAFT');
+    withdrawn.routes[0].stops = [];
+    withdrawn.routes[0].stopCount = 0;
+    api.getDispatchBoard.mockReturnValue(of(withdrawn));
+    api.getRouteMetrics.mockReturnValue(of(metrics({
+      returnToWarehousePath: path, returnWarehouseId: warehouse.id, returnWarehouseName: warehouse.name,
+    })));
+    api.getLiveFleet.mockReturnValue(of([
+      {id: 1, driverId: 1, lat: 22.61, lng: 120.31, timestamp: new Date().toISOString()},
+    ]));
+    push();
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+    expect(page.routeLines()[0]?.points).toEqual(path);
+
+    page.toggleRouteLines(false);
+    expect(page.routeLines()).toEqual([]);
+    page.toggleRouteLines(true);
+    expect(page.routeLines()[0]?.points).toEqual(path);
+
+    page.selectDay('2099-01-01');
+    expect(page.routeLines()).toEqual([]);
+    page.selectDay(workDate);
+    api.getLiveFleet.mockReturnValue(of([]));
+    vi.advanceTimersByTime(1000);
+    fixture.detectChanges();
+    expect(page.routeLines()).toEqual([]);
+  });
+
+  it('updates GPS on the next one-second poll without overlapping a slow request', () => {
+    const pending = new Subject<GpsPingDto[]>();
+    api.getLiveFleet.mockClear();
+    api.getLiveFleet.mockReturnValue(pending);
+    vi.advanceTimersByTime(3_000);
+    expect(api.getLiveFleet).toHaveBeenCalledTimes(1);
+
+    const first = {id: 1, driverId: 1, lat: 22.61, lng: 120.31, timestamp: new Date().toISOString()};
+    pending.next([first]);
+    pending.complete();
+    fixture.detectChanges();
+    expect(page.mapDrivers()[0]).toMatchObject({lat: first.lat, lng: first.lng});
+
+    const next = {...first, id: 2, lng: 120.32};
+    api.getLiveFleet.mockReturnValue(of([next]));
+    vi.advanceTimersByTime(999);
+    expect(api.getLiveFleet).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    fixture.detectChanges();
+    expect(api.getLiveFleet).toHaveBeenCalledTimes(2);
+    expect(page.mapDrivers()[0]).toMatchObject({lat: next.lat, lng: next.lng});
   });
 
   it('stays editable after withdrawal, a drag save and its real debounced board push', () => {

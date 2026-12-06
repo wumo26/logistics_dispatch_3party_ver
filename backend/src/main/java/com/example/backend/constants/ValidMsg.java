@@ -54,7 +54,7 @@ public final class ValidMsg {
     public static final String LOADING_BOX_COUNT_MIN = "點交箱數不能小於 0";
     public static final String LOADING_NOTES_MAX_LENGTH = "點交備註不能超過 500 字元";
     public static final String DELIVERY_ALREADY_ARRIVED = "這張訂單已經登記抵達門市";
-    public static final String DELIVERY_ARRIVE_STATUS_INVALID = "只有已點交的訂單可以登記抵達";
+    public static final String DELIVERY_ARRIVE_STATUS_INVALID = "只有已確認待送的訂單可以登記抵達";
     public static final String DELIVERY_LOADING_STATUS_INVALID = "只有待點交的訂單可以點交";
     public static final String DELIVERY_LOADING_OVER_COUNT = "實點箱數不能大於應到箱數 %d，多出來的箱子請退回倉庫";
     public static final String DELIVERY_LOADING_MISMATCH_DESCRIPTION = "倉庫點交不符：應到 %d 箱，實點 %d 箱";

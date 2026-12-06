@@ -2,6 +2,7 @@ package com.example.backend.controller;
 
 import com.example.backend.dto.request.DriverShiftDTO;
 import com.example.backend.dto.request.ScheduleMonthDTO;
+import com.example.backend.dto.respones.DispatchDriverShiftResponse;
 import com.example.backend.service.DriverScheduleService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -16,6 +17,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 
@@ -52,6 +54,13 @@ public class DriverScheduleController {
         return driverScheduleService.findMonthShifts(scheduleMonthId);
     }
 
+    @GetMapping("/dispatch-shifts")
+    public List<DispatchDriverShiftResponse> findDispatchShifts(
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date
+    ) {
+        return driverScheduleService.findDispatchShifts(date);
+    }
+
     /** 編輯草稿班表中的單一班次。 */
     @PutMapping("/shifts/{shiftId}")
     public DriverShiftDTO updateShift(
@@ -82,13 +91,19 @@ public class DriverScheduleController {
             @PathVariable Long shiftId,
             @Valid @RequestBody LeaveRequest request
     ) {
-        return driverScheduleService.markLeave(shiftId, request.getReason(), request.getVersion());
+        return driverScheduleService.markLeaveFromSchedule(shiftId, request.getReason(), request.getVersion());
     }
 
     /** 發布已排完的班表；發布後司機才查得到。 */
     @PostMapping("/months/{scheduleMonthId}/publish")
     public ScheduleMonthDTO publish(@PathVariable Long scheduleMonthId) {
         return driverScheduleService.publish(scheduleMonthId);
+    }
+
+    /** 開啟修訂草稿，上一版班表持續提供給司機。 */
+    @PostMapping("/months/{scheduleMonthId}/withdraw")
+    public ScheduleMonthDTO withdraw(@PathVariable Long scheduleMonthId) {
+        return driverScheduleService.withdraw(scheduleMonthId);
     }
 
     /** 請假原因資料。 */

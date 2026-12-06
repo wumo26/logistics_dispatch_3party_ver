@@ -316,7 +316,7 @@ public class ReportService {
             }
             List<ReportResponses.RouteOrder> deliveryOrder = assigned.stream()
                     .map(order -> new ReportResponses.RouteOrder(
-                            order.getId(), order.getOrderNumber(), order.getSequence(), order.getStoreId(),
+                            order.getId(), order.getDisplayOrderNumber(), order.getSequence(), order.getStoreId(),
                             storeName(stores, order.getStoreId()), order.getBoxCount(), order.getStatus().name()))
                     .toList();
             ReportResponses.RouteRow row = new ReportResponses.RouteRow(
@@ -632,7 +632,7 @@ public class ReportService {
             List<ReportResponses.DeliveryEvent> events = deliveries.stream().map(delivery -> {
                 OrdersEntity order = orderById.get(delivery.getOrderId());
                 return new ReportResponses.DeliveryEvent(
-                        delivery.getId(), delivery.getOrderId(), order.getOrderNumber(),
+                        delivery.getId(), delivery.getOrderId(), order.getDisplayOrderNumber(),
                         order.getDeliveryDate(), delivery.getArrivedAt(), delivery.getDeliveredAt(),
                         delivery.getNoSignature(), delivery.getPhotoUrl(),
                         delivery.getExpectedBoxCount(), delivery.getDeliveredBoxCount(),
@@ -697,7 +697,9 @@ public class ReportService {
                 continue;
             }
             OrdersEntity order = ordersById.get(exceptionCase.getOrderId());
-            Long currentDriverId = order == null ? null : assignedDriver(order, routesById);
+            Long recordedDriverId = exceptionCase.getAssignedDriverId();
+            Long currentDriverId = recordedDriverId != null ? recordedDriverId
+                    : order == null ? null : assignedDriver(order, routesById);
             if ((warehouseId != null && (order == null || !warehouseId.equals(order.getWarehouseId())))
                     || (storeId != null && (order == null || !storeId.equals(order.getStoreId())))
                     || (driverId != null && !driverId.equals(currentDriverId))
@@ -740,11 +742,12 @@ public class ReportService {
                     exceptionCase.getId(), exceptionCase.getType(), exceptionCase.getStatus(),
                     exceptionCase.getCreatedAt(), exceptionCase.getHandledAt(), resolutionMinutes,
                     exceptionCase.getHandledBy(), exceptionCase.getDescription(), exceptionCase.getResolution(),
-                    exceptionCase.getOrderId(), order == null ? null : order.getOrderNumber(),
+                    exceptionCase.getOrderId(), order == null ? null : order.getDisplayOrderNumber(),
                     order == null ? null : order.getWarehouseId(),
                     order == null ? null : order.getStoreId(),
                     currentDriverId,
-                    currentDriverId == null ? "UNKNOWN" : "CURRENT_ORDER_OR_ROUTE_ASSIGNMENT_ONLY",
+                    recordedDriverId != null ? "AT_EXCEPTION"
+                            : currentDriverId == null ? "UNKNOWN" : "CURRENT_ORDER_OR_ROUTE_ASSIGNMENT_ONLY",
                     order == null ? null : order.getRouteId(), photoUrl, photoStatus));
         }
         return new ReportResponses.Exceptions(

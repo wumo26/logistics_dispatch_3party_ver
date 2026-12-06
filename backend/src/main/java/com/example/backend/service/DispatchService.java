@@ -563,7 +563,7 @@ public class DispatchService {
      * <p>撤回保留所有路線與訂單綁定。司機端只繼續顯示已接手的貨物。</p>
      */
     public List<DispatchResponse> withdraw(LocalDate date) {
-        List<RoutesEntity> routes = routesDAO.findByDate(date);
+        List<RoutesEntity> routes = routesDAO.findByDateForUpdate(date);
         if (routes.isEmpty()) {
             throw new IllegalArgumentException("當天沒有可撤回的路線：" + date);
         }
@@ -779,7 +779,7 @@ public class DispatchService {
         DispatchResponse.StopResponse stop = new DispatchResponse.StopResponse();
         stop.setSequence(sequence);
         stop.setOrderId(order.getId());
-        stop.setOrderNumber(order.getOrderNumber());
+        stop.setOrderNumber(order.getDisplayOrderNumber());
         stop.setBoxCount(order.getBoxCount());
         stop.setItemDescription(order.getItemDescription());
         stop.setStoreId(order.getStoreId());
@@ -800,7 +800,7 @@ public class DispatchService {
     private DispatchResponse.UnassignedOrderResponse toUnassigned(OrdersEntity order, StoresEntity store) {
         DispatchResponse.UnassignedOrderResponse response = new DispatchResponse.UnassignedOrderResponse();
         response.setOrderId(order.getId());
-        response.setOrderNumber(order.getOrderNumber());
+        response.setOrderNumber(order.getDisplayOrderNumber());
         response.setBoxCount(order.getBoxCount());
         response.setStoreId(order.getStoreId());
         if (store != null) {

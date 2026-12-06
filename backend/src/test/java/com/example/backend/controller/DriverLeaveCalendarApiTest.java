@@ -22,6 +22,7 @@ import org.springframework.web.context.WebApplicationContext;
 import java.time.*;
 import java.util.List;
 import java.util.UUID;
+import static org.hamcrest.Matchers.contains;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -230,6 +231,219 @@ class DriverLeaveCalendarApiTest {
                 .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"代班已安排，核准預排\"}"))
                 .andExpect(status().isOk());
         assertEquals(ShiftType.LEAVE, shifts.findByDriverIdAndWorkDate(driverId, future).orElseThrow().getShiftType());
+    }
+
+    @Test void 班表尚未建立可先送出及核准假單且建表時只套用已核准日期() throws Exception {
+        YearMonth target = YearMonth.from(today).plusMonths(8);
+        while (months.findByScheduleMonth(target.atDay(1)).isPresent()) target = target.plusMonths(1);
+        LocalDate approvedDate = target.atDay(1);
+        if (approvedDate.getDayOfWeek() == DayOfWeek.SUNDAY) approvedDate = approvedDate.plusDays(1);
+        LocalDate pendingDate = approvedDate.plusDays(1);
+        if (pendingDate.getDayOfWeek() == DayOfWeek.SUNDAY) pendingDate = pendingDate.plusDays(1);
+        String approvedBatch = submitPlannedDay(approvedDate);
+        String pendingBatch = submitPlannedDay(pendingDate);
+
+        assertTrue(shifts.findByDriverIdAndWorkDate(driverId, approvedDate).isEmpty());
+        assertNull(requests.findByBatchIdOrderByWorkDateAsc(approvedBatch).getFirst().getDriverShiftId());
+        approvePlannedBatch(approvedBatch);
+        assertTrue(months.findByScheduleMonth(target.atDay(1)).isEmpty());
+
+        mvc.perform(post("/api/driver-schedules/months").param("month", target.toString())
+                        .header("Authorization", adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DRAFT"));
+
+        DriverShiftsEntity approved = shifts.findByDriverIdAndWorkDate(driverId, approvedDate).orElseThrow();
+        DriverShiftsEntity pending = shifts.findByDriverIdAndWorkDate(driverId, pendingDate).orElseThrow();
+        assertEquals(ShiftType.LEAVE, approved.getShiftType());
+        assertEquals(approved.getId(), requests.findByBatchIdOrderByWorkDateAsc(approvedBatch).getFirst().getDriverShiftId());
+        assertEquals(ShiftType.UNASSIGNED, pending.getShiftType());
+        assertEquals(pending.getId(), requests.findByBatchIdOrderByWorkDateAsc(pendingBatch).getFirst().getDriverShiftId());
+
+        approvePlannedBatch(pendingBatch);
+        assertEquals(ShiftType.LEAVE, shifts.findByDriverIdAndWorkDate(driverId, pendingDate).orElseThrow().getShiftType());
+    }
+
+    @Test void 預排時段先核准後建表仍保留原上班班次與回覆() throws Exception {
+        YearMonth target = YearMonth.from(today).plusMonths(9);
+        while (months.findByScheduleMonth(target.atDay(1)).isPresent()) target = target.plusMonths(1);
+        LocalDate date = target.atDay(1);
+        if (date.getDayOfWeek() == DayOfWeek.SUNDAY) date = date.plusDays(1);
+        String partial = """
+                {"groups":[{"workDates":["%s"],"leaveType":"SICK","reason":"預約回診",
+                "leaveStart":"14:00","leaveEnd":"16:00"}]}
+                """.formatted(date);
+        String result = mvc.perform(post("/api/driver/leave-requests/planned-batches").header("Authorization", driverToken)
+                        .contentType(MediaType.APPLICATION_JSON).content(partial))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].items[0].fullDay").value(false))
+                .andExpect(jsonPath("$[0].items[0].leaveStart").value("14:00:00"))
+                .andExpect(jsonPath("$[0].items[0].leaveEnd").value("16:00:00"))
+                .andReturn().getResponse().getContentAsString();
+        String batchId = JsonPath.read(result, "$[0].batchId");
+        approvePlannedBatch(batchId);
+        assertNull(requests.findByBatchIdOrderByWorkDateAsc(batchId).getFirst().getDriverShiftId());
+        mvc.perform(get("/api/reports/performance").header("Authorization", adminToken)
+                        .param("from", date.toString()).param("to", date.toString()))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/driver/leave-requests").header("Authorization", driverToken)
+                        .param("unreadOnly", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].status").value("APPROVED"))
+                .andExpect(jsonPath("$[0].decisionReason").value("人力已安排"));
+
+        mvc.perform(post("/api/driver-schedules/months").param("month", target.toString())
+                        .header("Authorization", adminToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("DRAFT"));
+        DriverShiftsEntity shift = shifts.findByDriverIdAndWorkDate(driverId, date).orElseThrow();
+        String monthPath = "/api/driver-schedules/months/" + shift.getScheduleMonthId();
+        assertEquals(shift.getId(), requests.findByBatchIdOrderByWorkDateAsc(batchId).getFirst().getDriverShiftId());
+        mvc.perform(get("/api/leave-requests/drivers/" + driverId + "/monthly").header("Authorization", adminToken)
+                        .param("month", target.toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.records[0].leaveStart").value("14:00:00"))
+                .andExpect(jsonPath("$.records[0].leaveEnd").value("16:00:00"));
+        mvc.perform(put("/api/driver-schedules/shifts/" + shift.getId()).header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(workingShiftUpdate(shift, "08:00", "15:00")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(put("/api/driver-schedules/shifts/" + shift.getId()).header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(workingShiftUpdate(shift, "08:00", "17:00")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.shiftType").value("WORK"));
+        for (DriverShiftsEntity other : shifts.findAllByScheduleMonthIdOrderByWorkDateAscDriverIdAsc(shift.getScheduleMonthId())) {
+            if (other.getShiftType() == ShiftType.UNASSIGNED) other.setShiftType(ShiftType.DAY_OFF);
+        }
+        shifts.flush();
+        mvc.perform(post(monthPath + "/publish").header("Authorization", adminToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PUBLISHED"));
+        assertDriverSeesShift(date, ShiftType.WORK);
+        Number id = JsonPath.read(result, "$[0].items[0].id");
+        mvc.perform(post("/api/driver/leave-requests/" + id + "/read").header("Authorization", driverToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.driverReadAt").isNotEmpty());
+        mvc.perform(get("/api/driver/leave-requests").header("Authorization", driverToken)
+                        .param("unreadOnly", "true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test void 當日與補請時段可審核回覆並保留各自上班班次() throws Exception {
+        LocalDate past = today.minusDays(2);
+        work(today, ShiftType.WORK);
+        work(past, ShiftType.WORK);
+        String temporary = """
+                {"workDate":"%s","leaveType":"SICK","reason":"上午就醫","leaveStart":"08:00","leaveEnd":"10:00"}
+                """.formatted(today);
+        String temporaryResult = mvc.perform(post("/api/driver/leave-requests").header("Authorization", driverToken)
+                        .contentType(MediaType.APPLICATION_JSON).content(temporary))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.fullDay").value(false))
+                .andExpect(jsonPath("$.leaveEnd").value("10:00:00"))
+                .andReturn().getResponse().getContentAsString();
+        Number temporaryId = JsonPath.read(temporaryResult, "$.id");
+        String makeupResult = mvc.perform(post("/api/driver/leave-requests/makeup-batch")
+                        .header("Authorization", driverToken).contentType(MediaType.APPLICATION_JSON)
+                        .content(payload(List.of(past)).replace("}", ",\"leaveStart\":\"13:00\",\"leaveEnd\":\"15:00\"}")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].fullDay").value(false))
+                .andExpect(jsonPath("$[0].leaveStart").value("13:00:00"))
+                .andReturn().getResponse().getContentAsString();
+        Number makeupId = JsonPath.read(makeupResult, "$[0].id");
+        mvc.perform(patch("/api/leave-requests/" + temporaryId + "/approve").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"完成代班安排\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.decisionReason").value("完成代班安排"));
+        mvc.perform(patch("/api/leave-requests/" + makeupId + "/reject").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"請補充時段說明\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.decisionReason").value("請補充時段說明"));
+        assertDriverSeesShift(today, ShiftType.WORK);
+        assertDriverSeesShift(past, ShiftType.WORK);
+        mvc.perform(get("/api/driver/leave-requests").header("Authorization", driverToken)
+                        .param("unreadOnly", "true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(2));
+        mvc.perform(get("/api/reports/performance").header("Authorization", adminToken)
+                        .param("from", today.toString()).param("to", today.toString()).param("driverId", driverId.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.shifts[0].expectedStartAt").value(today + "T10:00:00"));
+    }
+
+    @Test void 已發布班表可以一次代排兩筆未來上班班次為請假() throws Exception {
+        LocalDate date = YearMonth.from(today).plusMonths(1).atDay(1);
+        DriverShiftsEntity first = work(date, ShiftType.WORK);
+        DriverShiftsEntity second = work(date.plusDays(1), ShiftType.WORK);
+        mvc.perform(put("/api/driver-schedules/months/" + first.getScheduleMonthId() + "/shifts/batch")
+                        .header("Authorization", adminToken).contentType(MediaType.APPLICATION_JSON)
+                        .content("[" + leaveShiftUpdate(first) + "," + leaveShiftUpdate(second) + "]"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].shiftType").value("LEAVE"))
+                .andExpect(jsonPath("$[1].shiftType").value("LEAVE"));
+    }
+
+    @Test void 撤回班表只開啟修訂重新發布後司機才看到調整() throws Exception {
+        YearMonth target = YearMonth.from(today).plusMonths(10);
+        while (months.findByScheduleMonth(target.atDay(1)).isPresent()) target = target.plusMonths(1);
+        LocalDate editedDate = target.atDay(1);
+        if (editedDate.getDayOfWeek() == DayOfWeek.SUNDAY) editedDate = editedDate.plusDays(1);
+
+        mvc.perform(post("/api/driver-schedules/months").param("month", target.toString())
+                        .header("Authorization", adminToken))
+                .andExpect(status().isOk());
+        long monthId = months.findByScheduleMonth(target.atDay(1)).orElseThrow().getId();
+        for (DriverShiftsEntity shift : shifts.findAllByScheduleMonthIdOrderByWorkDateAscDriverIdAsc(monthId)) {
+            shift.setShiftType(ShiftType.WORK);
+        }
+        shifts.flush();
+        String monthUrl = "/api/driver-schedules/months/" + monthId;
+        mvc.perform(post(monthUrl + "/publish").header("Authorization", adminToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.revisionOpen").value(false));
+        DriverShiftsEntity editedShift = shifts.findByDriverIdAndWorkDate(driverId, editedDate).orElseThrow();
+        assertDriverSeesShift(editedDate, ShiftType.WORK);
+
+        mvc.perform(post(monthUrl + "/withdraw").header("Authorization", driverToken))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(monthUrl + "/withdraw").header("Authorization", adminToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PUBLISHED"))
+                .andExpect(jsonPath("$.revisionOpen").value(true));
+        mvc.perform(put(monthUrl + "/shifts/batch").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON).content("[" + leaveShiftUpdate(editedShift) + "]"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].shiftType").value("LEAVE"));
+        mvc.perform(get(monthUrl + "/shifts").header("Authorization", adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.id == " + editedShift.getId() + ")].shiftType", contains("LEAVE")));
+        assertDriverSeesShift(editedDate, ShiftType.WORK);
+
+        mvc.perform(post(monthUrl + "/publish").header("Authorization", adminToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.revisionOpen").value(false));
+        assertDriverSeesShift(editedDate, ShiftType.LEAVE);
+    }
+
+    private void assertDriverSeesShift(LocalDate date, ShiftType type) throws Exception {
+        mvc.perform(get("/api/driver/shifts").header("Authorization", driverToken)
+                        .param("from", date.toString()).param("to", date.toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].shiftType").value(type.name()));
+    }
+
+    private String leaveShiftUpdate(DriverShiftsEntity shift) {
+        return "{\"id\":" + shift.getId() + ",\"version\":" + shift.getVersion()
+                + ",\"shiftType\":\"LEAVE\",\"changeReason\":\"主管代排\"}";
+    }
+
+    private String workingShiftUpdate(DriverShiftsEntity shift, String start, String end) {
+        return """
+                {"id":%d,"version":%d,"shiftType":"WORK","workStart":"%s","workEnd":"%s"}
+                """.formatted(shift.getId(), shift.getVersion(), start, end);
+    }
+
+    private String submitPlannedDay(LocalDate date) throws Exception {
+        String body = mvc.perform(post("/api/driver/leave-requests/planned-batches").header("Authorization", driverToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"groups\":[{\"workDates\":[\"" + date + "\"],\"leaveType\":\"ANNUAL\",\"reason\":\"家庭安排\"}]}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        return JsonPath.read(body, "$[0].batchId");
+    }
+
+    private void approvePlannedBatch(String batchId) throws Exception {
+        mvc.perform(patch("/api/leave-requests/batches/" + batchId + "/approve").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"人力已安排\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("APPROVED"));
     }
 
     String token(String role, Long id) {

@@ -34,8 +34,10 @@ import jakarta.persistence.EntityNotFoundException;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -43,6 +45,7 @@ import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -139,14 +142,14 @@ public class DriverLeaveRequestService {
     }
 
     /**
-     * 司機預先排假：一種假別可一次勾選多個未來上班日；不同假別各自形成一組。
+     * 可在班表建立前先選未來日期，同一假別的日期一起審核。
      * 所有日期先完成驗證才寫入，避免同一批只有部分成功。
      */
     public List<DriverLeaveBatchResponse> submitPlannedBatches(
             Long driverId,
             DriverPlannedLeaveBatchRequestDTO dto
     ) {
-        DriversEntity driver = requireActiveDriver(driverId);
+        DriversEntity driver = requireActiveDriver(lockDriverForSchedule(driverId));
         if (dto == null || dto.getGroups() == null || dto.getGroups().isEmpty()) {
             throw new IllegalArgumentException("至少要有一組預排請假");
         }
@@ -162,9 +165,11 @@ public class DriverLeaveRequestService {
             if (group.getLeaveType() == LeaveType.ABSENT) {
                 throw new IllegalArgumentException("曠職只能由主管依出勤狀況認定");
             }
+            LeavePeriod period = requestedPeriod(group.getLeaveStart(), group.getLeaveEnd());
             String reason = requireText(group.getReason(), "每組預排請假都必須填寫原因");
-            List<LocalDate> dates = group.getWorkDates().stream().sorted().toList();
-            List<DriverShiftsEntity> shifts = new ArrayList<>();
+            List<PlannedLeaveDay> days = new ArrayList<>();
+            List<LocalDate> dates = group.getWorkDates().stream()
+                    .sorted(Comparator.nullsFirst(Comparator.naturalOrder())).toList();
             for (LocalDate date : dates) {
                 if (date == null || !date.isAfter(today)) {
                     throw new IllegalArgumentException("預排請假只能選擇明天以後的日期");
@@ -172,27 +177,30 @@ public class DriverLeaveRequestService {
                 if (!selectedDates.add(date)) {
                     throw new IllegalArgumentException("同一日期不能重複放在不同預排請假組別");
                 }
-                DriverShiftsEntity shift = requirePublishedWorkingShift(driverId, date);
-                ensureNoConflict(driverId, date, new LeavePeriod(true, null, null));
-                shifts.add(shift);
+                DriverShiftsEntity shift = shiftsDAO.findForUpdateByDriverIdAndWorkDate(driverId, date).orElse(null);
+                validatePlannedPeriod(date, shift, driver, period);
+                ensureNoConflict(driverId, date, period);
+                days.add(new PlannedLeaveDay(date, shift == null ? null : shift.getId()));
             }
             preparedGroups.add(new PreparedLeaveGroup(
-                    UUID.randomUUID().toString(), group.getLeaveType(), reason, shifts));
+                    UUID.randomUUID().toString(), group.getLeaveType(), reason, period, days));
         }
 
         List<DriverLeaveBatchResponse> result = new ArrayList<>();
         for (PreparedLeaveGroup group : preparedGroups) {
             List<DriverLeaveRequestsEntity> savedItems = new ArrayList<>();
-            for (DriverShiftsEntity shift : group.shifts()) {
+            for (PlannedLeaveDay day : group.days()) {
                 DriverLeaveRequestsEntity request = new DriverLeaveRequestsEntity();
                 request.setBatchId(group.batchId());
                 request.setRequestMode(LeaveRequestMode.PREPLANNED);
                 request.setDriverId(driverId);
-                request.setDriverShiftId(shift.getId());
-                request.setWorkDate(shift.getWorkDate());
+                request.setDriverShiftId(day.shiftId());
+                request.setWorkDate(day.date());
                 request.setRequestedLeaveType(group.leaveType());
                 request.setLeaveType(group.leaveType());
-                request.setFullDay(true);
+                request.setFullDay(group.period().fullDay());
+                request.setLeaveStart(group.period().start());
+                request.setLeaveEnd(group.period().end());
                 request.setRequestReason(group.reason());
                 request.setSubmissionSource(LeaveSubmissionSource.DRIVER);
                 request.setDriverReadAt(LocalDateTime.now(TAIPEI));
@@ -422,9 +430,10 @@ public class DriverLeaveRequestService {
         requireAdmin(adminId);
         DriverLeaveRequestsEntity request = findPending(requestId);
         requireSingleRequest(request);
-        return approvePendingRequest(request, approvedType, decisionReason, adminId, adminAccount);
+        return approvePendingRequest(request, approvedType, decisionReason, adminId, adminAccount, null);
     }
 
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public DriverLeaveBatchResponse approveBatch(
             String batchId,
             String decisionReason,
@@ -432,10 +441,13 @@ public class DriverLeaveRequestService {
             String adminAccount
     ) {
         requireAdmin(adminId);
+        Long driverId = requestsDAO.findDriverIdForBatch(batchId)
+                .orElseThrow(() -> new EntityNotFoundException("找不到預排請假群組"));
+        DriversEntity driver = lockDriverForSchedule(driverId);
         List<DriverLeaveRequestsEntity> requests = findPendingBatch(batchId);
         String normalizedReason = requireText(decisionReason, "核准請假必須填寫原因");
         requests.forEach(request -> approvePendingRequest(
-                request, null, normalizedReason, adminId, adminAccount));
+                request, null, normalizedReason, adminId, adminAccount, driver));
         return toBatchResponse(requests);
     }
 
@@ -444,19 +456,40 @@ public class DriverLeaveRequestService {
             LeaveType approvedType,
             String decisionReason,
             Long adminId,
-            String adminAccount
+            String adminAccount,
+            DriversEntity plannedDriver
     ) {
-        DriverShiftsEntity shift = requireMatchingShift(request);
         LeaveRequestStatus oldStatus = request.getStatus();
         LeaveType oldType = request.getLeaveType();
         LeaveType finalType = approvedType == null ? request.getLeaveType() : approvedType;
 
-        if (Boolean.TRUE.equals(request.getFullDay())
-                && request.getRequestMode() == LeaveRequestMode.PREPLANNED
-                && finalType != LeaveType.ABSENT) {
-            scheduleService.markLeave(shift.getId(), request.getRequestReason(), shift.getVersion());
-        } else if (shift.getShiftType() != ShiftType.WORK) {
-            throw new IllegalArgumentException("部分時段請假必須保留為上班班次");
+        boolean planned = request.getRequestMode() == LeaveRequestMode.PREPLANNED
+                && finalType != LeaveType.ABSENT;
+        DriverShiftsEntity shift;
+        if (planned) {
+            if (request.getWorkDate().isBefore(LocalDate.now(TAIPEI))) {
+                throw new IllegalArgumentException("不能核准已過期的預排請假，請使用事後補請");
+            }
+            LeavePeriod period = requestedPeriod(request.getLeaveStart(), request.getLeaveEnd());
+            if (!period.fullDay()) {
+                monthsDAO.findForUpdateByScheduleMonth(request.getWorkDate().withDayOfMonth(1));
+            }
+            shift = request.getDriverShiftId() == null
+                    ? shiftsDAO.findByDriverIdAndWorkDate(request.getDriverId(), request.getWorkDate()).orElse(null)
+                    : requireMatchingShift(request);
+            validatePlannedPeriod(request.getWorkDate(), shift,
+                    plannedDriver == null ? requireDriver(request.getDriverId()) : plannedDriver, period);
+            if (shift != null) {
+                if (period.fullDay()) {
+                    scheduleService.markLeave(shift.getId(), DriverScheduleService.plannedLeaveReason(request), shift.getVersion());
+                }
+                request.setDriverShiftId(shift.getId());
+            }
+        } else {
+            shift = requireMatchingShift(request);
+            if (shift.getShiftType() != ShiftType.WORK) {
+                throw new IllegalArgumentException("部分時段請假必須保留為上班班次");
+            }
         }
 
         request.setLeaveType(finalType);
@@ -468,7 +501,9 @@ public class DriverLeaveRequestService {
         recordEvent(saved, LeaveRequestEventType.APPROVED, LeaveSubmissionSource.ADMIN,
                 adminId, adminAccount, oldStatus, saved.getStatus(), oldType,
                 saved.getLeaveType(), saved.getDecisionReason());
-        coverLateAbsenceIfApplicable(saved, shift);
+        if (shift != null) {
+            coverLateAbsenceIfApplicable(saved, shift);
+        }
 
         DriverLeaveResponse response = toResponse(saved);
         eventPublisher.publishEvent(LeaveNotificationEvent.driver(response));
@@ -783,6 +818,25 @@ public class DriverLeaveRequestService {
         return shift;
     }
 
+    private void validatePlannedPeriod(LocalDate date, DriverShiftsEntity shift, DriversEntity driver, LeavePeriod period) {
+        DriverShiftsEntity.Assignment assignment = shift == null ? null : shift.assignment(shift.isDraftOnly());
+        boolean scheduled = assignment != null && assignment.type() == ShiftType.WORK;
+        if (!scheduled && (date.getDayOfWeek() == DayOfWeek.SUNDAY
+                || (assignment != null && assignment.type() != ShiftType.UNASSIGNED))) {
+            throw new IllegalArgumentException(date + " 已休假或不是上班日，不需申請預排請假");
+        }
+        if (!period.fullDay()) {
+            LocalTime start = scheduled ? assignment.start() : driver.getWorkStart();
+            LocalTime end = scheduled ? assignment.end() : driver.getWorkEnd();
+            if (start == null || end == null || !end.isAfter(start)) {
+                throw new IllegalArgumentException(date + " 沒有完整的上班時間，無法申請部分時段預排假");
+            }
+            if (period.start().isBefore(start) || period.end().isAfter(end)) {
+                throw new IllegalArgumentException(date + " 的請假時段必須在上班時間 " + start + " 至 " + end + " 內");
+            }
+        }
+    }
+
     private DriverShiftsEntity requireMatchingShift(DriverLeaveRequestsEntity request) {
         DriverShiftsEntity shift = shiftsDAO.findById(request.getDriverShiftId())
                 .orElseThrow(() -> new EntityNotFoundException("請假單對應的班次已不存在"));
@@ -871,7 +925,15 @@ public class DriverLeaveRequestService {
     }
 
     private DriversEntity requireActiveDriver(Long driverId) {
-        DriversEntity driver = requireDriver(driverId);
+        return requireActiveDriver(requireDriver(driverId));
+    }
+
+    private DriversEntity lockDriverForSchedule(Long driverId) {
+        return driversDAO.findForScheduleUpdate(driverId)
+                .orElseThrow(() -> new EntityNotFoundException("找不到司機，ID：" + driverId));
+    }
+
+    private DriversEntity requireActiveDriver(DriversEntity driver) {
         if (!Boolean.TRUE.equals(driver.getIsActive())) {
             throw new IllegalArgumentException("司機帳號已停用，不能申請請假");
         }
@@ -1000,11 +1062,14 @@ public class DriverLeaveRequestService {
     private record PreparedMakeupLeave(LocalDate workDate, Long shiftId, LeaveType leaveType,
             String reason, String evidencePhotoUrl, DriverLeaveRequestsEntity systemRecord, LeavePeriod period) { }
 
+    private record PlannedLeaveDay(LocalDate date, Long shiftId) {}
+
     private record PreparedLeaveGroup(
             String batchId,
             LeaveType leaveType,
             String reason,
-            List<DriverShiftsEntity> shifts
+            LeavePeriod period,
+            List<PlannedLeaveDay> days
     ) {
     }
 }

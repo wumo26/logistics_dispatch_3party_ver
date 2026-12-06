@@ -1,6 +1,7 @@
 package com.example.backend.service;
 
 import com.example.backend.constants.OrderStatus;
+import com.example.backend.constants.RouteStatus;
 import com.example.backend.dao.DriversDAO;
 import com.example.backend.dao.OrdersDAO;
 import com.example.backend.dao.RoutesDAO;
@@ -8,13 +9,16 @@ import com.example.backend.dao.StoresDAO;
 import com.example.backend.dao.VehiclesDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.dto.respones.DispatchResponse;
+import com.example.backend.dto.respones.DriverTasksResponse;
 import com.example.backend.entity.OrdersEntity;
+import com.example.backend.entity.RoutesEntity;
 import com.example.backend.entity.StoresEntity;
 import com.example.backend.entity.WarehousesEntity;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -38,12 +42,15 @@ class DispatchBoardServiceTest {
     private static final Long WAREHOUSE = 1L;
 
     private StoresDAO storesDAO;
+    private RoutesDAO routesDAO;
+    private DriverTasksService driverTasks;
     private DispatchBoardService service;
 
     @BeforeEach
     void setUp() {
         OrdersDAO ordersDAO = mock(OrdersDAO.class);
-        RoutesDAO routesDAO = mock(RoutesDAO.class);
+        routesDAO = mock(RoutesDAO.class);
+        driverTasks = mock(DriverTasksService.class);
         storesDAO = mock(StoresDAO.class);
         VehiclesDAO vehiclesDAO = mock(VehiclesDAO.class);
         DriversDAO driversDAO = mock(DriversDAO.class);
@@ -75,7 +82,7 @@ class DispatchBoardServiceTest {
         });
 
         service = new DispatchBoardService(
-                ordersDAO, routesDAO, storesDAO, vehiclesDAO, driversDAO, warehousesDAO);
+                ordersDAO, routesDAO, storesDAO, vehiclesDAO, driversDAO, warehousesDAO, driverTasks);
     }
 
     @Test
@@ -95,6 +102,23 @@ class DispatchBoardServiceTest {
         assertEquals("B 店", board.getPendingConfirmOrders().get(0).getStoreName());
         assertEquals("A 店", board.getUnassignedOrders().get(0).getStoreName());
         verify(storesDAO, times(1)).findAllById(any());
+    }
+
+    @Test
+    void 保留無門市但仍須回倉的路線() {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Taipei"));
+        var returnRoute = new RoutesEntity();
+        returnRoute.setId(20L);
+        returnRoute.setStatus(RouteStatus.DRAFT);
+        var idleRoute = new RoutesEntity();
+        idleRoute.setId(21L);
+        idleRoute.setStatus(RouteStatus.DRAFT);
+        when(routesDAO.findByDateAndWarehouseId(today, WAREHOUSE)).thenReturn(List.of(returnRoute, idleRoute));
+        when(driverTasks.findReturnWarehouseForRoute(returnRoute, today))
+                .thenReturn(Optional.of(new DriverTasksResponse.Warehouse()));
+
+        assertEquals(List.of(20L), service.getBoard(today, WAREHOUSE).getRoutes().stream()
+                .map(DispatchResponse.RouteResponse::getRouteId).toList());
     }
 
     private OrdersEntity order(Long id, String orderNumber, Long storeId, OrderStatus status) {

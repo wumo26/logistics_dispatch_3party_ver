@@ -23,7 +23,7 @@ export type OrderStatus =
   | 'COMPLETED'
   | 'CANCELLED'
   | 'FAILED';
-export type OrderType = 'NORMAL' | 'REPLENISHMENT';
+export type OrderType = 'NORMAL' | 'REPLENISHMENT' | 'REDELIVERY';
 export type ExceptionStatus = 'OPEN' | 'CLOSED';
 export type ExceptionType =
   | 'NO_SIGNATURE'
@@ -32,7 +32,8 @@ export type ExceptionType =
   | 'SHORTAGE_AND_DAMAGE'
   | 'DRIVER_REPORT'
   | 'PHONE_HANDLED'
-  | 'LOADING_MISMATCH';
+  | 'LOADING_MISMATCH'
+  | 'UNSETTLED_ORDER';
 export type DriverApplicationStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 export type EmergencyLeaveStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 export type AttendanceStatus = 'WORKING' | 'ON_BREAK' | 'OVERTIME' | 'CLOCKED_OUT';
@@ -46,6 +47,7 @@ export interface ExceptionCaseDto {
   sourceOrderId: number | null;
   sourceOrderNumber: string | null;
   sourceOrderType: OrderType | null;
+  assignedDriverId?: number | null;
   deliveryRecordId: number | null;
   expectedBoxCount: number | null;
   deliveredBoxCount: number | null;
@@ -164,6 +166,7 @@ export interface ScheduleMonthDto {
   status: ScheduleStatus;
   generatedAt: string;
   publishedAt: string | null;
+  revisionOpen?: boolean;
 }
 
 /** 指定月份中，一位司機的一日班次。 */
@@ -183,6 +186,12 @@ export interface DriverShiftDto {
   version: number | null;
 }
 
+export interface DispatchDriverShiftDto {
+  driverId: number;
+  shiftType: ShiftType;
+  clockedIn: boolean | null;
+}
+
 /** 對應 PUT /api/driver-schedules/shifts/{shiftId}。 */
 export interface DriverShiftUpdateRequest {
   shiftType: ShiftType;
@@ -199,7 +208,7 @@ export interface DriverLeaveRequestDto {
   requestMode: LeaveRequestMode;
   driverId: number;
   driverName: string;
-  driverShiftId: number;
+  driverShiftId: number | null;
   workDate: string;
   requestedLeaveType: LeaveType;
   leaveType: LeaveType;
@@ -301,6 +310,12 @@ export interface RouteMetricsDto {
   gpsEstimatedFuelCost: number | null;
   remainingKm: number | null;
   remainingDriveMinutes: number | null;
+  nextOrderId?: number | null;
+  nextStoreId?: number | null;
+  nextStopPath?: [number, number][] | null;
+  returnToWarehousePath?: [number, number][] | null;
+  returnWarehouseId?: number | null;
+  returnWarehouseName?: string | null;
   estimatedNextArrivalAt: string | null;
   estimatedReturnAt: string | null;
   mileageStatus: string | null;
@@ -399,6 +414,7 @@ export interface ReportRecoveryDto {
   deliveredRecoveryOrders: number; outstandingRecoveryOrders: number; recoveryShare: number | null;
 }
 export interface ReportOrderOutcomeDto {
+  overdueException?: boolean;
   orderType: string | null; parentOrderId: number | null; attempted: boolean; recovery: boolean; recoveryReason: string | null;
   orderId: number; orderNumber: string; date: string; warehouseId: number | null; warehouseName: string;
   storeId: number | null; storeName: string; driverId: number | null; status: string;
@@ -465,6 +481,12 @@ export interface WarehouseDto {
   isActive: boolean;
 }
 
+export interface WarehouseStoreOption {
+  id: number;
+  storeCode: string;
+  name: string;
+}
+
 export interface OrderDto {
   id?: number;
   orderNumber: string;
@@ -478,6 +500,7 @@ export interface OrderDto {
   boxCount: number;
   notes: string;
   deliveryDate: string;
+  completionDate?: string | null;
   status: OrderStatus;
   assignedVehicleId?: number;
   assignedDriverId?: number;
@@ -489,6 +512,7 @@ export interface OrderDto {
 /** 一張訂單的單一商品，送出時不帶 id 的項目會由後端建立。 */
 export interface OrderItemDto {
   id?: number;
+  productId?: number | null;
   productCode?: string;
   itemName: string;
   expectedQuantity: number;
@@ -500,6 +524,13 @@ export interface OrderItemDto {
   checkedByDriverId?: number | null;
   loadingNotes?: string | null;
   loadingMismatchReported?: boolean;
+}
+
+export interface ProductDto {
+  id: number;
+  code: string;
+  name: string;
+  unit: string;
 }
 
 /**

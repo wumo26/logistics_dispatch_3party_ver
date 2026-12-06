@@ -21,6 +21,10 @@ public class ExceptionCasesEntity {
     @Column
     private Long orderId;
 
+    /** 異常發生時的指派司機。舊案或尚未派車的案件可為空。 */
+    @Column
+    private Long assignedDriverId;
+
     /** 發生異常的配送紀錄。 */
     @Column
     private Long deliveryRecordId;
@@ -62,7 +66,9 @@ public class ExceptionCasesEntity {
 
     @PrePersist
     public void onCreate() {
-        this.createdAt = LocalDateTime.now();
+        if (createdAt == null) {
+            createdAt = LocalDateTime.now();
+        }
     }
 
     public Long getId() {
@@ -79,6 +85,14 @@ public class ExceptionCasesEntity {
 
     public void setOrderId(Long orderId) {
         this.orderId = orderId;
+    }
+
+    public Long getAssignedDriverId() {
+        return assignedDriverId;
+    }
+
+    public void setAssignedDriverId(Long assignedDriverId) {
+        this.assignedDriverId = assignedDriverId;
     }
 
     public Long getDeliveryRecordId() {

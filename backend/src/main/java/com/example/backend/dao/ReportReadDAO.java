@@ -102,7 +102,7 @@ public class ReportReadDAO {
     public List<DriverShiftsEntity> publishedShifts(LocalDate from, LocalDate to) {
         return entityManager.createQuery("""
                         select s from DriverShiftsEntity s, ScheduleMonthsEntity m
-                        where s.scheduleMonthId = m.id and m.status = :published
+                        where s.scheduleMonthId = m.id and m.status = :published and s.draftOnly = false
                           and s.workDate between :from and :to
                         order by s.workDate, s.driverId
                         """, DriverShiftsEntity.class)

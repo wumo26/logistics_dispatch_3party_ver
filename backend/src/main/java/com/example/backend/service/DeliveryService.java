@@ -39,7 +39,7 @@ import java.util.Set;
 
 import static com.example.backend.constants.ValidMsg.*;
 
-/** 司機倉庫點交、抵達、完成交貨與無人簽收的共用交易流程。 */
+/** 司機抵達、門市驗收交貨、無人簽收和舊版點交流程。 */
 @Service
 @Transactional
 public class DeliveryService {
@@ -128,8 +128,24 @@ public class DeliveryService {
     /** 抵達門市後建立本次配送紀錄，訂單進入配送中。 */
     public DeliveryRecordResponse arrive(Long driverId, ArriveRequestDTO request) {
         LocalDateTime now = LocalDateTime.now(TAIPEI);
+        // 與撤回、改派保持先路線後訂單的鎖定順序。
+        Long routeId = routesDAO.findForOrderForUpdate(request.getOrderId())
+                .map(RoutesEntity::getId).orElseThrow(() -> {
+                    if (!ordersDAO.existsById(request.getOrderId())) {
+                        return new EntityNotFoundException(DELIVERY_ORDER_NOT_FOUND.formatted(request.getOrderId()));
+                    }
+                    return new IllegalArgumentException(DELIVERY_ROUTE_REQUIRED);
+                });
         OrdersEntity order = findAuthorizedOrderForUpdate(driverId, request.getOrderId(), now.toLocalDate());
-        requireOrderStatus(order, OrderStatus.LOADED, DELIVERY_ARRIVE_STATUS_INVALID);
+        if (!routeId.equals(order.getRouteId())) {
+            throw new IllegalArgumentException("任務路線已變更，請重新整理後再登記抵達");
+        }
+        if (order.getStatus() == OrderStatus.CONFIRMED) {
+            preTripInspectionService.requirePassed(driverId, routeId);
+        } else if (order.getStatus() != OrderStatus.LOADED) {
+            throw new IllegalArgumentException(DELIVERY_ARRIVE_STATUS_INVALID
+                    + DELIVERY_STATUS_SUFFIX.formatted(order.getStatus()));
+        }
 
         if (deliveryRecordsDAO.findFirstByOrderIdOrderByIdDesc(order.getId())
                 .filter(this::isInProgress)
@@ -140,6 +156,7 @@ public class DeliveryService {
         DeliveryRecordsEntity record = new DeliveryRecordsEntity();
         record.setOrderId(order.getId());
         record.setArrivedAt(now);
+        record.setWarehouseCheckSkipped(order.getStatus() == OrderStatus.CONFIRMED);
         record.setExpectedBoxCount(order.getBoxCount());
         record.setShortageBoxCount(0);
         record.setDamagedBoxCount(0);
@@ -166,6 +183,10 @@ public class DeliveryService {
         int damaged = valueOrZero(request.getDamagedBoxCount());
         int replacement = valueOrZero(request.getReplacementRequiredBoxCount());
         validateDeliveryCounts(expected, delivered, shortage, damaged, replacement);
+        String notes = trimToNull(request.getNotes());
+        if (request.isContentsShortage() && notes == null) {
+            throw new IllegalArgumentException("箱內商品短少請註明門市點出的品項與數量");
+        }
 
         DeliveryRecordsEntity record = findInProgressRecord(order.getId());
         record.setDeliveredAt(now);
@@ -176,7 +197,7 @@ public class DeliveryService {
         record.setDamagedBoxCount(damaged);
         record.setReplacementRequiredBoxCount(replacement);
         record.setPhotoUrl(trimToNull(request.getPhotoUrl()));
-        record.setNotes(trimToNull(request.getNotes()));
+        record.setNotes(notes);
         record.setNoSignature(false);
 
         record = deliveryRecordsDAO.save(record);
@@ -186,11 +207,11 @@ public class DeliveryService {
                 ? createReplacementOrder(order, replacement, now.toLocalDate().plusDays(1))
                 : null;
         Long exceptionCaseId = createQualityExceptionIfNeeded(
-                order, record, shortage, damaged, replacement, followUpOrder);
+                driverId, order, record, request.isContentsShortage(), followUpOrder, now);
         return toResponse(record, order, exceptionCaseId, followUpOrder);
     }
 
-    /** 無人簽收會保留原單與本次紀錄，並建立隔日待確認的重送新單。 */
+    /** 無人簽收立即進異常中心，重送保留同一個對外單號。 */
     public DeliveryRecordResponse noSignature(Long driverId, NoSignatureRequestDTO request) {
         LocalDateTime now = LocalDateTime.now(TAIPEI);
         OrdersEntity order = findAuthorizedOrderForUpdate(driverId, request.getOrderId(), now.toLocalDate());
@@ -208,13 +229,18 @@ public class DeliveryService {
         record.setHandledAt(now);
         record = deliveryRecordsDAO.save(record);
 
-        OrdersEntity followUpOrder = createRedeliveryOrder(order, "NS", now.toLocalDate().plusDays(1));
+        OrdersEntity followUpOrder = RedeliveryOrder.from(order, "NR", now.toLocalDate().plusDays(1), record.getId());
+        followUpOrder.setDisplayOrderNumber(order.getDisplayOrderNumber());
+        followUpOrder = ordersDAO.save(followUpOrder);
 
         ExceptionCasesEntity exceptionCase = new ExceptionCasesEntity();
         exceptionCase.setOrderId(order.getId());
+        exceptionCase.setAssignedDriverId(driverId);
+        exceptionCase.setCreatedAt(now);
         exceptionCase.setDeliveryRecordId(record.getId());
         exceptionCase.setFollowUpOrderId(followUpOrder.getId());
         exceptionCase.setReviewAvailableAt(followUpOrder.getDeliveryDate().atTime(6, 0));
+        exceptionCase.setQueuedAt(now);
         exceptionCase.setType(ExceptionType.NO_SIGNATURE);
         exceptionCase.setDescription(
                 record.getNotes() == null ? DELIVERY_NO_SIGNATURE_DESCRIPTION : record.getNotes());
@@ -222,45 +248,18 @@ public class DeliveryService {
         exceptionCase = exceptionCasesDAO.save(exceptionCase);
 
         order.setStatus(OrderStatus.NO_SIGNATURE);
+        order.setAssignedDriverId(driverId);
         ordersDAO.save(order);
         return toResponse(record, order, exceptionCase.getId(), followUpOrder);
     }
 
-    /** 整張原單改日重送。無人簽收（NS）與點交不符（LD）共用，單號前綴區分是哪一種。 */
+    /** 點交不符的補送單，仍交由主管確認。 */
     private OrdersEntity createRedeliveryOrder(
             OrdersEntity sourceOrder,
             String numberPrefix,
             LocalDate deliveryDate
     ) {
-        int retryCount = valueOrZero(sourceOrder.getRetryCount()) + 1;
-        OrdersEntity followUpOrder = new OrdersEntity();
-        followUpOrder.setOrderNumber(redeliveryOrderNumber(
-                numberPrefix, sourceOrder.getId(), deliveryDate, retryCount));
-        followUpOrder.setStoreId(sourceOrder.getStoreId());
-        followUpOrder.setWarehouseId(sourceOrder.getWarehouseId());
-        followUpOrder.setSourceVendor(sourceOrder.getSourceVendor());
-        followUpOrder.setItemDescription(sourceOrder.getItemDescription());
-        followUpOrder.setBoxCount(sourceOrder.getBoxCount());
-        followUpOrder.setNotes(sourceOrder.getNotes());
-        followUpOrder.setDeliveryDate(deliveryDate);
-        followUpOrder.setStatus(OrderStatus.PENDING_CONFIRM);
-        followUpOrder.setOrderType(OrderType.REDELIVERY);
-        followUpOrder.setParentOrderId(sourceOrder.getId());
-        followUpOrder.setRetryCount(retryCount);
-        copyItems(sourceOrder, followUpOrder);
-        return ordersDAO.save(followUpOrder);
-    }
-
-    private String redeliveryOrderNumber(
-            String prefix,
-            Long sourceOrderId,
-            LocalDate deliveryDate,
-            int retryCount
-    ) {
-        String compactDate = deliveryDate.format(DateTimeFormatter.BASIC_ISO_DATE).substring(2);
-        String sourceId = Long.toString(sourceOrderId, 36).toUpperCase();
-        String retry = Integer.toString(retryCount, 36).toUpperCase();
-        return prefix + "-" + compactDate + "-" + sourceId + "-" + retry;
+        return ordersDAO.save(RedeliveryOrder.from(sourceOrder, numberPrefix, deliveryDate));
     }
 
     private String loadingMismatchDescription(
@@ -285,28 +284,38 @@ public class DeliveryService {
     }
 
     private Long createQualityExceptionIfNeeded(
+            Long driverId,
             OrdersEntity order,
             DeliveryRecordsEntity record,
-            int shortage,
-            int damaged,
-            int replacement,
-            OrdersEntity followUpOrder
+            boolean contentsShortage,
+            OrdersEntity followUpOrder,
+            LocalDateTime now
     ) {
-        if (shortage == 0 && damaged == 0) {
+        int shortage = record.getShortageBoxCount();
+        int damaged = record.getDamagedBoxCount();
+        int replacement = record.getReplacementRequiredBoxCount();
+        boolean hasShortage = shortage > 0 || contentsShortage;
+        if (!hasShortage && damaged == 0) {
             return null;
         }
         ExceptionCasesEntity exceptionCase = new ExceptionCasesEntity();
         exceptionCase.setOrderId(order.getId());
+        exceptionCase.setAssignedDriverId(driverId);
         exceptionCase.setDeliveryRecordId(record.getId());
-        exceptionCase.setType(shortage > 0 && damaged > 0
+        exceptionCase.setType(hasShortage && damaged > 0
                 ? ExceptionType.SHORTAGE_AND_DAMAGE
-                : shortage > 0 ? ExceptionType.SHORTAGE : ExceptionType.DAMAGE);
-        exceptionCase.setDescription("交貨短少 " + shortage + " 箱、損壞 " + damaged
-                + " 箱、需補送 " + replacement + " 箱");
+                : hasShortage ? ExceptionType.SHORTAGE : ExceptionType.DAMAGE);
+        String notes = record.getNotes();
+        exceptionCase.setDescription("門市驗收短少 " + shortage + " 箱、毀損 " + damaged
+                + " 箱、需補送 " + replacement + " 箱"
+                + (contentsShortage ? "；箱內商品短少" : "")
+                + (notes == null ? "" : "；備註：" + notes));
         if (followUpOrder != null) {
             exceptionCase.setFollowUpOrderId(followUpOrder.getId());
-            exceptionCase.setReviewAvailableAt(followUpOrder.getDeliveryDate().atTime(6, 0));
         }
+        exceptionCase.setReviewAvailableAt(now);
+        exceptionCase.setQueuedAt(now);
+        exceptionCase.setCreatedAt(now);
         exceptionCase.setStatus(ExceptionStatus.OPEN);
         return exceptionCasesDAO.save(exceptionCase).getId();
     }
@@ -327,13 +336,15 @@ public class DeliveryService {
         followUpOrder.setSourceVendor(sourceOrder.getSourceVendor());
         followUpOrder.setItemDescription(sourceOrder.getItemDescription());
         followUpOrder.setBoxCount(replacementBoxes);
-        followUpOrder.setNotes("來源訂單 " + sourceOrder.getOrderNumber() + " 的品質異常補送");
+        followUpOrder.setNotes("來源訂單 " + sourceOrder.getDisplayOrderNumber() + " 的品質異常補送");
         followUpOrder.setDeliveryDate(deliveryDate);
         followUpOrder.setStatus(OrderStatus.PENDING_CONFIRM);
         followUpOrder.setOrderType(OrderType.REPLENISHMENT);
         followUpOrder.setParentOrderId(sourceOrder.getId());
         followUpOrder.setRetryCount(retryCount);
-        copyItems(sourceOrder, followUpOrder);
+        if (replacementBoxes == sourceOrder.getBoxCount()) {
+            RedeliveryOrder.copyItems(sourceOrder, followUpOrder);
+        }
         return ordersDAO.save(followUpOrder);
     }
 
@@ -417,26 +428,13 @@ public class DeliveryService {
                 order.getLoadedAt(),
                 exceptionCase == null ? null : exceptionCase.getId(),
                 followUpOrder == null ? null : followUpOrder.getId(),
-                followUpOrder == null ? null : followUpOrder.getOrderNumber(),
+                followUpOrder == null ? null : followUpOrder.getDisplayOrderNumber(),
                 followUpOrder == null ? null : followUpOrder.getDeliveryDate(),
                 checkedItemCount,
                 items.size(),
                 checkedItemCount == items.size(),
                 items
         );
-    }
-
-    private void copyItems(OrdersEntity sourceOrder, OrdersEntity targetOrder) {
-        for (OrderItemsEntity source : sourceOrder.getItems()) {
-            OrderItemsEntity copy = new OrderItemsEntity();
-            copy.setProductCode(source.getProductCode());
-            copy.setItemName(source.getItemName());
-            copy.setExpectedQuantity(source.getExpectedQuantity());
-            copy.setUnit(source.getUnit());
-            copy.setSequence(source.getSequence());
-            copy.setNotes(source.getNotes());
-            targetOrder.addItem(copy);
-        }
     }
 
     private OrdersEntity findAuthorizedOrderForUpdate(Long driverId, Long orderId, LocalDate today) {
@@ -553,7 +551,7 @@ public class DeliveryService {
                 record.getNoSignature(),
                 exceptionCaseId,
                 followUpOrder == null ? null : followUpOrder.getId(),
-                followUpOrder == null ? null : followUpOrder.getOrderNumber(),
+                followUpOrder == null ? null : followUpOrder.getDisplayOrderNumber(),
                 followUpOrder == null ? null : followUpOrder.getDeliveryDate()
         );
     }

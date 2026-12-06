@@ -15,8 +15,7 @@ class DispatchWorkflowMaintenanceTest {
         DispatchVehicleMaintenanceGuard maintenance = mock(DispatchVehicleMaintenanceGuard.class);
         DispatchWorkflowService workflow = new DispatchWorkflowService(dispatch,
                 mock(DispatchBoardService.class), existingGuard, mock(DispatchDraftService.class),
-                metrics, mock(DispatchSlotService.class), mock(DispatchDayService.class), maintenance,
-                mock(PreTripInspectionService.class));
+                metrics, mock(DispatchSlotService.class), mock(DispatchDayService.class), maintenance);
         LocalDate date = LocalDate.of(2026, 9, 27);
         doThrow(new IllegalArgumentException("禁止出車"))
                 .when(maintenance).assertCanPublishWithFreshMetrics(date);
@@ -29,19 +28,4 @@ class DispatchWorkflowMaintenanceTest {
         verify(dispatch, never()).publish(date);
     }
 
-    @Test void withdrawInvalidatesInspectionBeforeChangingRoutes() {
-        DispatchService dispatch = mock(DispatchService.class);
-        DispatchGuardService guard = mock(DispatchGuardService.class);
-        PreTripInspectionService inspection = mock(PreTripInspectionService.class);
-        DispatchWorkflowService workflow = new DispatchWorkflowService(dispatch,
-                mock(DispatchBoardService.class), guard, mock(DispatchDraftService.class),
-                mock(RoutePlanMetricsService.class), mock(DispatchSlotService.class),
-                mock(DispatchDayService.class), mock(DispatchVehicleMaintenanceGuard.class), inspection);
-        LocalDate date = LocalDate.of(2026, 9, 27);
-
-        workflow.withdraw(date);
-        var order = inOrder(inspection, dispatch);
-        order.verify(inspection).prepareWithdraw(date);
-        order.verify(dispatch).withdraw(date);
-    }
 }

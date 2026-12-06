@@ -145,6 +145,7 @@ export class DriverSchedule implements OnInit {
   readonly monthlyLeaveSummaries = signal<Record<number, DriverMonthlyLeaveSummaryDto>>({});
   readonly monthlyLeaveLoadingIds = signal<number[]>([]);
   readonly monthlyLeaveErrors = signal<Record<number, string>>({});
+  private readonly monthlyLeaveRequests = new Map<number, symbol>();
   readonly hoveredDriverId = signal<number | null>(null);
   readonly selectedLeaveDetailDriverId = signal<number | null>(null);
   readonly leaveTooltipPosition = signal({top: 0, left: 0});
@@ -157,16 +158,25 @@ export class DriverSchedule implements OnInit {
   /** 預設先選週一至週五，主管最常用的週班規則只需要按一次即可套用。 */
   readonly selectedWeekdayIndexes = signal<number[]>([...workdayIndexes]);
   readonly selectedBatchDriverIds = signal<number[]>([]);
+  readonly selectingLeaveShifts = signal(false);
+  readonly selectedLeaveShiftIds = signal<number[]>([]);
+  readonly batchShiftLeaveReason = signal('');
+  private readonly batchLeaveStartDate = signal('');
   readonly weekdayOptions = weekdayOptions;
 
   readonly days = computed(() => this.buildMonthDays(this.selectedMonth()));
-  readonly isDraft = computed(() => this.scheduleMonth()?.status === 'DRAFT');
-  readonly isPublished = computed(() => this.scheduleMonth()?.status === 'PUBLISHED');
+  readonly isRevisionOpen = computed(() => this.scheduleMonth()?.revisionOpen === true);
+  readonly isDraft = computed(() => this.scheduleMonth()?.status === 'DRAFT' || this.isRevisionOpen());
+  readonly isPublished = computed(() => this.scheduleMonth()?.status === 'PUBLISHED' && !this.isRevisionOpen());
   readonly selectedShift = computed(() => {
     const selectedId = this.selectedShiftId();
     return selectedId === null
       ? null
       : (this.shifts().find((shift) => shift.id === selectedId) ?? null);
+  });
+  readonly canEditSelectedShift = computed(() => {
+    const shift = this.selectedShift();
+    return !!shift && this.isDraft() && this.canEditDraftDate(shift.workDate);
   });
   readonly selectedDriver = computed(() => {
     const driverId = this.selectedShift()?.driverId;
@@ -210,7 +220,7 @@ export class DriverSchedule implements OnInit {
     const regularDayShifts = shifts.filter((shift) => !this.isSundayDate(shift.workDate));
     return {
       drivers: new Set(shifts.map((shift) => shift.driverId)).size,
-      work: regularDayShifts.filter((shift) => shift.shiftType === 'WORK').length,
+      work: shifts.filter((shift) => shift.shiftType === 'WORK').length,
       leave: regularDayShifts.filter((shift) => shift.shiftType === 'LEAVE').length,
       unassigned: regularDayShifts.filter((shift) => shift.shiftType === 'UNASSIGNED').length,
     };
@@ -246,7 +256,7 @@ export class DriverSchedule implements OnInit {
     this.selectedMonth.set(
       `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}`,
     );
-    this.monthlyLeaveSummaries.set({});
+    this.clearMonthlyLeaveSummaries();
     this.resetSelection();
     this.loadMonth();
   }
@@ -260,7 +270,7 @@ export class DriverSchedule implements OnInit {
     }
 
     this.selectedMonth.set(month);
-    this.monthlyLeaveSummaries.set({});
+    this.clearMonthlyLeaveSummaries();
     this.resetSelection();
     this.loadMonth();
   }
@@ -291,6 +301,7 @@ export class DriverSchedule implements OnInit {
     if (this.saving()) {
       return;
     }
+    this.clearMonthlyLeaveSummaries();
     this.loadDrivers();
     this.loadMonth();
     this.loadPendingLeaveRequests();
@@ -381,6 +392,13 @@ export class DriverSchedule implements OnInit {
   }
 
   protected selectShift(shift: DriverShiftDto): void {
+    if (this.selectingLeaveShifts()) {
+      if (this.canSelectLeaveShift(shift)) {
+        this.selectedLeaveShiftIds.update(ids => ids.includes(shift.id)
+          ? ids.filter(id => id !== shift.id) : [...ids, shift.id]);
+      }
+      return;
+    }
     if (this.isSundayDate(shift.workDate)) {
       return;
     }
@@ -388,6 +406,58 @@ export class DriverSchedule implements OnInit {
     this.editorForm.set(this.toEditorForm(shift));
     this.errorMessage.set('');
     this.actionMessage.set('');
+  }
+
+  protected toggleLeaveShiftSelection(): void {
+    if (!this.scheduleMonth() || this.saving()) return;
+    const startSelection = !this.selectingLeaveShifts();
+    this.resetSelection();
+    if (startSelection) this.batchLeaveStartDate.set(this.todayValue());
+    this.selectingLeaveShifts.set(startSelection);
+  }
+
+  protected canSelectLeaveShift(shift: DriverShiftDto): boolean {
+    if (this.saving() || this.isSundayDate(shift.workDate)) return false;
+    const today = this.batchLeaveStartDate();
+    if (this.isPublished()) return shift.workDate > today && shift.shiftType === 'WORK';
+    const eligibleDate = this.isRevisionOpen() ? shift.workDate > today : shift.workDate >= today;
+    return eligibleDate && (shift.shiftType === 'WORK' || shift.shiftType === 'UNASSIGNED');
+  }
+
+  protected saveSelectedLeaveShifts(): void {
+    const month = this.scheduleMonth();
+    const reason = this.batchShiftLeaveReason().trim();
+    if (!month || !this.selectingLeaveShifts() || this.saving() || !reason) return;
+    const chosen = new Set(this.selectedLeaveShiftIds());
+    const shifts = this.shifts().filter(shift => chosen.has(shift.id));
+    if (!shifts.length || shifts.length !== chosen.size || shifts.some(shift => !this.canSelectLeaveShift(shift))) {
+      this.errorMessage.set('所選班次已變更，請重新選取可安排請假的班次。');
+      return;
+    }
+    const updates = shifts.map(shift => ({
+      ...shift,
+      shiftType: 'LEAVE' as const,
+      workStart: null,
+      workEnd: null,
+      overtimeMinutes: 0,
+      changeReason: reason,
+    }));
+    this.saveBatchShifts(month.id, updates, '已將選取班次設為請假。');
+  }
+
+  protected hasUnscheduledLeave(batch: DriverLeaveBatchDto): boolean {
+    return batch.items.some(item => item.driverShiftId == null);
+  }
+
+  protected leaveTimeLabel(request: DriverLeaveRequestDto): string {
+    return request.fullDay ? '整天' : `${this.formatTime(request.leaveStart)}～${this.formatTime(request.leaveEnd)}`;
+  }
+
+  protected sharedBatchLeaveTime(batch: DriverLeaveBatchDto): string | null {
+    const [first, ...remaining] = batch.items;
+    if (!first) return null;
+    const time = this.leaveTimeLabel(first);
+    return remaining.every(item => this.leaveTimeLabel(item) === time) ? time : null;
   }
 
   protected updateLeaveReviewReason(requestId: number, event: Event): void {
@@ -545,6 +615,7 @@ export class DriverSchedule implements OnInit {
         this.actionMessage.set(
           decision === 'approve'
             ? `${updated.driverName} 的 ${updated.workDates.length} 天預排請假已核准。`
+              + (this.hasUnscheduledLeave(updated) ? '尚未排班的日期將在建立班表時帶入。' : '')
             : `${updated.driverName} 的預排請假已退回。`,
         );
         this.reviewingBatchId.set(null);
@@ -668,7 +739,16 @@ export class DriverSchedule implements OnInit {
 
   protected isRosterVisibleLeave(request: DriverLeaveRequestDto): boolean {
     return request.status === 'APPROVED'
-      && (request.requestMode === 'PREPLANNED' || request.requestMode === 'ADMIN_PLANNED_PARTIAL');
+      && request.requestMode !== 'SYSTEM_NO_SHOW'
+      && request.leaveType !== 'ABSENT';
+  }
+
+  protected rosterLeaveDescription(records: DriverLeaveRequestDto[]): string {
+    return records.map(request => `已核准${this.leaveTypeLabel(request.leaveType)} ${this.leaveTimeLabel(request)}`).join('、');
+  }
+
+  protected rosterLeaveLabel(records: DriverLeaveRequestDto[]): string {
+    return records.some(request => request.fullDay) ? '整天請假' : '部分請假';
   }
 
   protected formatLeaveHistoryTime(value: string): string {
@@ -745,12 +825,7 @@ export class DriverSchedule implements OnInit {
   protected saveShift(): void {
     const shift = this.selectedShift();
     const form = this.editorForm();
-    if (!shift || !form || this.isSundayDate(shift.workDate) || !this.isDraft() || this.saving()) {
-      return;
-    }
-
-    if (form.shiftType === 'LEAVE') {
-      this.markLeave();
+    if (!shift || !form || this.isSundayDate(shift.workDate) || !this.canEditSelectedShift() || this.saving()) {
       return;
     }
 
@@ -778,7 +853,7 @@ export class DriverSchedule implements OnInit {
   protected markLeave(): void {
     const shift = this.selectedShift();
     const form = this.editorForm();
-    if (!shift || !form || !this.canMarkLeave() || this.saving()) {
+    if (!shift || !form || !this.isPublished() || !this.canMarkLeave() || this.saving()) {
       return;
     }
 
@@ -840,11 +915,34 @@ export class DriverSchedule implements OnInit {
     this.api.publishScheduleMonth(month.id).subscribe({
       next: (publishedMonth) => {
         this.scheduleMonth.set(publishedMonth);
-        this.actionMessage.set('班表已發布，司機端現在可以讀取本月班次。');
-        this.saving.set(false);
+        this.resetSelection();
+        this.actionMessage.set(month.revisionOpen ? '修訂班表已發布，司機端已更新。'
+          : '班表已發布，司機端現在可以讀取本月班次。');
+        this.loadShifts(publishedMonth.id);
       },
       error: (error: unknown) => {
         this.errorMessage.set(this.readError(error, '無法發布班表。'));
+        this.saving.set(false);
+      },
+    });
+  }
+
+  protected withdrawMonth(): void {
+    const month = this.scheduleMonth();
+    if (!month || !this.isPublished() || this.saving()) return;
+
+    this.saving.set(true);
+    this.errorMessage.set('');
+    this.actionMessage.set('');
+    this.api.withdrawScheduleMonth(month.id).subscribe({
+      next: revision => {
+        this.scheduleMonth.set(revision);
+        this.resetSelection();
+        this.actionMessage.set('已開啟修訂草稿，司機繼續使用上一版班表。');
+        this.loadShifts(revision.id);
+      },
+      error: (error: unknown) => {
+        this.errorMessage.set(this.readError(error, '無法撤回班表發布。'));
         this.saving.set(false);
       },
     });
@@ -864,7 +962,7 @@ export class DriverSchedule implements OnInit {
   }
 
   protected scheduleStatusLabel(): string {
-    return this.isPublished() ? '已發布' : '草稿中';
+    return this.isRevisionOpen() ? '修訂草稿' : this.isPublished() ? '已發布' : '草稿中';
   }
 
   protected displayMonth(): string {
@@ -873,17 +971,18 @@ export class DriverSchedule implements OnInit {
   }
 
   protected isSelected(shift: DriverShiftDto): boolean {
-    return this.selectedShiftId() === shift.id;
+    return this.selectingLeaveShifts() ? this.selectedLeaveShiftIds().includes(shift.id)
+      : this.selectedShiftId() === shift.id;
   }
 
   protected canMarkLeave(): boolean {
     const shift = this.selectedShift();
     return (
       !!shift &&
+      this.isPublished() &&
       !this.isSundayDate(shift.workDate) &&
       shift.workDate >= this.todayValue() &&
-      shift.shiftType !== 'LEAVE' &&
-      (this.isDraft() || shift.shiftType === 'WORK')
+      shift.shiftType === 'WORK'
     );
   }
 
@@ -925,24 +1024,37 @@ export class DriverSchedule implements OnInit {
   }
 
   private loadDriverMonthlyLeaveSummary(driverId: number): void {
-    if (this.monthlyLeaveSummaries()[driverId] || this.isMonthlyLeaveLoading(driverId)) {
+    if (this.monthlyLeaveSummaries()[driverId] || this.monthlyLeaveRequests.has(driverId)) {
       return;
     }
+    const request = Symbol();
+    this.monthlyLeaveRequests.set(driverId, request);
     this.monthlyLeaveLoadingIds.update((ids) => [...ids, driverId]);
     this.monthlyLeaveErrors.update((errors) => ({...errors, [driverId]: ''}));
     this.api.getDriverMonthlyLeaveSummary(driverId, this.selectedMonth()).subscribe({
       next: (summary) => {
+        if (this.monthlyLeaveRequests.get(driverId) !== request) return;
         this.monthlyLeaveSummaries.update((items) => ({...items, [driverId]: summary}));
+        this.monthlyLeaveRequests.delete(driverId);
         this.monthlyLeaveLoadingIds.update((ids) => ids.filter((id) => id !== driverId));
       },
       error: (error: unknown) => {
+        if (this.monthlyLeaveRequests.get(driverId) !== request) return;
         this.monthlyLeaveErrors.update((errors) => ({
           ...errors,
           [driverId]: this.readError(error, '無法取得本月請假摘要。'),
         }));
+        this.monthlyLeaveRequests.delete(driverId);
         this.monthlyLeaveLoadingIds.update((ids) => ids.filter((id) => id !== driverId));
       },
     });
+  }
+
+  private clearMonthlyLeaveSummaries(): void {
+    this.monthlyLeaveRequests.clear();
+    this.monthlyLeaveSummaries.set({});
+    this.monthlyLeaveLoadingIds.set([]);
+    this.monthlyLeaveErrors.set({});
   }
 
   private reloadDriverMonthlyLeaveSummary(driverId: number): void {
@@ -951,7 +1063,8 @@ export class DriverSchedule implements OnInit {
       delete next[driverId];
       return next;
     });
-    this.monthlyLeaveErrors.update((errors) => ({...errors, [driverId]: ''}));
+    this.monthlyLeaveRequests.delete(driverId);
+    this.monthlyLeaveLoadingIds.update((ids) => ids.filter((id) => id !== driverId));
     this.loadDriverMonthlyLeaveSummary(driverId);
   }
 
@@ -983,6 +1096,7 @@ export class DriverSchedule implements OnInit {
       const targetType = shiftType === undefined ? undefined : targetTypeByWeekday.get(shiftType);
       if (
         !selectedDriverIds.has(shift.driverId) ||
+        !this.canEditDraftDate(shift.workDate) ||
         shiftType === 0 ||
         !targetType ||
         shift.shiftType === 'LEAVE' ||
@@ -1005,16 +1119,19 @@ export class DriverSchedule implements OnInit {
       return;
     }
 
-    this.saving.set(true);
-    this.errorMessage.set('');
-    this.actionMessage.set('');
-
     const updates = targets.map(({shiftId, request}) => {
       const current = this.shifts().find((shift) => shift.id === shiftId)!;
       return {...current, ...request};
     });
 
-    this.api.updateDriverShiftsBatch(month.id, updates).subscribe({
+    this.saveBatchShifts(month.id, updates, successMessage);
+  }
+
+  private saveBatchShifts(monthId: number, updates: DriverShiftDto[], successMessage: string): void {
+    this.saving.set(true);
+    this.errorMessage.set('');
+    this.actionMessage.set('');
+    this.api.updateDriverShiftsBatch(monthId, updates).subscribe({
         next: (updatedShifts) => {
           const updatedById = new Map(updatedShifts.map((shift) => [shift.id, shift]));
           this.shifts.update((shifts) =>
@@ -1028,7 +1145,7 @@ export class DriverSchedule implements OnInit {
           this.errorMessage.set(this.readError(error, '批次更新班次失敗，已重新讀取班表。'));
           this.resetSelection();
           // 後端批次 API 會整批回滾；仍重讀資料以處理其他人同時修改的情況。
-          this.loadShifts(month.id);
+          this.loadShifts(monthId);
         },
       });
   }
@@ -1083,6 +1200,7 @@ export class DriverSchedule implements OnInit {
   }
 
   private loadMonth(): void {
+    const requestedMonth = this.selectedMonth();
     this.loading.set(true);
     this.errorMessage.set('');
     this.actionMessage.set('');
@@ -1090,12 +1208,14 @@ export class DriverSchedule implements OnInit {
     this.scheduleMonth.set(null);
     this.shifts.set([]);
 
-    this.api.getScheduleMonth(this.selectedMonth()).subscribe({
+    this.api.getScheduleMonth(requestedMonth).subscribe({
       next: (month) => {
+        if (this.selectedMonth() !== requestedMonth) return;
         this.scheduleMonth.set(month);
         this.loadShifts(month.id);
       },
       error: (error: unknown) => {
+        if (this.selectedMonth() !== requestedMonth) return;
         if (this.isMissingScheduleError(error)) {
           this.scheduleMissing.set(true);
         } else {
@@ -1107,13 +1227,19 @@ export class DriverSchedule implements OnInit {
   }
 
   private loadShifts(scheduleMonthId: number): void {
+    const requestedMonth = this.selectedMonth();
     this.api.getScheduleMonthShifts(scheduleMonthId).subscribe({
       next: (shifts) => {
+        if (this.selectedMonth() !== requestedMonth || this.scheduleMonth()?.id !== scheduleMonthId) return;
         this.shifts.set(shifts);
         this.loading.set(false);
         this.saving.set(false);
+        for (const driverId of new Set(shifts.map(shift => shift.driverId))) {
+          this.loadDriverMonthlyLeaveSummary(driverId);
+        }
       },
       error: (error: unknown) => {
+        if (this.selectedMonth() !== requestedMonth || this.scheduleMonth()?.id !== scheduleMonthId) return;
         this.errorMessage.set(this.readError(error, '無法取得整月班次。'));
         this.loading.set(false);
         this.saving.set(false);
@@ -1176,6 +1302,9 @@ export class DriverSchedule implements OnInit {
   private resetSelection(): void {
     this.selectedShiftId.set(null);
     this.editorForm.set(null);
+    this.selectingLeaveShifts.set(false);
+    this.selectedLeaveShiftIds.set([]);
+    this.batchShiftLeaveReason.set('');
   }
 
   private buildMonthDays(monthValue: string): MonthDay[] {
@@ -1214,6 +1343,10 @@ export class DriverSchedule implements OnInit {
     const value = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
 
     return `${value('year')}-${value('month')}-${value('day')}`;
+  }
+
+  private canEditDraftDate(workDate: string): boolean {
+    return !this.isRevisionOpen() || workDate > this.todayValue();
   }
 
   private toTimeInput(value: string | null): string {

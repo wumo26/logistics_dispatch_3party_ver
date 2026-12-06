@@ -54,6 +54,22 @@ describe('日曆下方的新請假流程', () => {
     expect(fixture.nativeElement.textContent).not.toContain('申請進度');
   });
 
+  it.each(['planned', 'temporary', 'makeup'] as const)('%s 預設整天，勾選後才顯示時間欄位', async mode => {
+    composer.open(mode); await render();
+    const checkbox = fixture.nativeElement.querySelector('input[type=checkbox]') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect(fixture.nativeElement.querySelectorAll('input[type=time]')).toHaveLength(0);
+    checkbox.click(); await render();
+    expect(fixture.nativeElement.querySelectorAll('input[type=time][required]')).toHaveLength(2);
+    expect(composer.timeError()).toContain('開始與結束');
+    composer.leaveStart.set('08:00'); composer.leaveEnd.set('09:00');
+    checkbox.click(); await render();
+    expect(fixture.nativeElement.querySelectorAll('input[type=time]')).toHaveLength(0);
+    expect(composer.leaveStart()).toBe('');
+    expect(composer.leaveEnd()).toBe('');
+    expect(composer.timeError()).toBe('');
+  });
+
   it('先選假別，排假只開放未來上班日；今天、過去與休假日不可選', () => {
     composer.open('planned');
     expect(composer.canSelectDate(date(28))).toBe(false);
@@ -84,6 +100,46 @@ describe('日曆下方的新請假流程', () => {
     composer.toggleDate(new Date(2026, 9, 2)); composer.reason.set('家庭安排'); composer.submit();
     expect(api['submitPlannedLeaveBatches']).toHaveBeenCalledWith({groups: [{workDates: ['2026-09-28', '2026-10-02'], leaveType: 'ANNUAL', reason: '家庭安排'}]});
     expect(composer.activeMode()).toBeNull();
+  });
+
+  it('預排時段可以跨月複選；已核准時段不重疊才可再選', async () => {
+    fixture.componentRef.setInput('requests', [request('2026-09-28', {status: 'APPROVED', fullDay: false,
+      leaveStart: '08:30:00', leaveEnd: '09:00:30'})]);
+    composer.open('planned'); composer.chooseType('ANNUAL'); await render();
+    expect(composer.canSelectDate(date(28))).toBe(false);
+    composer.setPartialDay(true);
+    composer.leaveStart.set('09:00'); composer.leaveEnd.set('10:00');
+    expect(composer.canSelectDate(date(28))).toBe(false);
+    composer.leaveStart.set('09:01');
+    expect(composer.canSelectDate(date(28))).toBe(true);
+    composer.toggleDate(date(28));
+    composer.leaveEnd.set(''); await render();
+    expect(composer.selectedDates()).toEqual(['2026-09-28']);
+    composer.leaveEnd.set('10:00');
+    fixture.componentRef.setInput('month', new Date(2026, 9, 1));
+    fixture.componentRef.setInput('shifts', []); await render();
+    composer.toggleDate(new Date(2026, 9, 2)); composer.reason.set('家庭安排'); composer.submit();
+    expect(api['submitPlannedLeaveBatches']).toHaveBeenCalledWith({groups: [{
+      workDates: ['2026-09-28', '2026-10-02'], leaveType: 'ANNUAL', reason: '家庭安排', leaveStart: '09:01', leaveEnd: '10:00',
+    }]});
+  });
+
+  it('未建立班表的未來日期可申請，固定公休和已申請日期仍不可選', async () => {
+    composer.open('planned');
+    composer.chooseType('ANNUAL');
+    fixture.componentRef.setInput('month', new Date(2026, 9, 1));
+    fixture.componentRef.setInput('shifts', []);
+    fixture.componentRef.setInput('requests', [request('2026-10-05')]);
+    await render();
+
+    expect(composer.canSelectDate(new Date(2026, 9, 4))).toBe(false);
+    expect(composer.canSelectDate(new Date(2026, 9, 5))).toBe(false);
+    composer.toggleDate(new Date(2026, 9, 6));
+    composer.reason.set('提前安排');
+    composer.submit();
+    expect(api['submitPlannedLeaveBatches']).toHaveBeenCalledWith({
+      groups: [{workDates: ['2026-10-06'], leaveType: 'ANNUAL', reason: '提前安排'}],
+    });
   });
 
   it('當日臨請日期固定今天，不可改選其他天', () => {
@@ -132,23 +188,34 @@ describe('日曆下方的新請假流程', () => {
     fixture.componentRef.setInput('requests', [request('2026-09-27', {requestMode: 'TEMPORARY', fullDay: false, leaveStart: '08:00:00', leaveEnd: '09:00:00'})]);
     await render();
     composer.open('temporary'); composer.chooseType('SICK'); composer.reason.set('下午回診');
-    composer.leaveStart.set('13:00'); composer.leaveEnd.set('17:00'); composer.submit();
+    composer.setPartialDay(true); composer.leaveStart.set('13:00'); composer.leaveEnd.set('17:00'); composer.submit();
     expect(composer.selectionBlocked()).toBe(true);
     expect(api['submitLeaveRequest']).not.toHaveBeenCalled();
   });
 
   it('部分時段臨請檢查起訖時間，完整時段才會送出', () => {
-    composer.open('temporary'); composer.chooseType('SICK'); composer.reason.set('下午回診'); composer.leaveStart.set('13:00'); composer.submit();
+    composer.open('temporary'); composer.chooseType('SICK'); composer.reason.set('下午回診');
+    composer.setPartialDay(true); composer.leaveStart.set('13:00'); composer.submit();
     expect(api['submitLeaveRequest']).not.toHaveBeenCalled();
     composer.leaveEnd.set('17:00'); composer.submit();
     expect(api['submitLeaveRequest']).toHaveBeenCalledWith(expect.objectContaining({leaveStart: '13:00', leaveEnd: '17:00'}));
   });
 
+  it('已打上班卡的當日臨請提示勾選時段並禁止整天送出', async () => {
+    fixture.componentRef.setInput('todayClockedIn', true);
+    composer.open('temporary'); composer.chooseType('SICK'); composer.reason.set('下午回診'); await render();
+    expect(fixture.nativeElement.querySelector('.time-error').textContent).toContain('已打上班卡');
+    expect(fixture.nativeElement.querySelector('button[type=submit]').disabled).toBe(true);
+    composer.submit();
+    expect(api['submitLeaveRequest']).not.toHaveBeenCalled();
+  });
+
   it('補請有起訖時間欄位，可先選上班日再補時間，送出多日共用時段', async () => {
     composer.open('makeup'); composer.chooseType('SICK'); await render();
-    expect(fixture.nativeElement.querySelectorAll('input[type=time]')).toHaveLength(2);
-    expect(fixture.nativeElement.textContent).toContain('有打卡的上班日須填起訖時間');
+    expect(fixture.nativeElement.textContent).toContain('有打卡的日期須勾選時段');
     composer.toggleDate(date(24)); composer.toggleDate(date(25));
+    fixture.nativeElement.querySelector('input[type=checkbox]').click(); await render();
+    expect(fixture.nativeElement.querySelectorAll('input[type=time]')).toHaveLength(2);
     composer.leaveStart.set('08:00'); composer.leaveEnd.set('09:00'); await render();
     expect(api['getMakeupLeaveCandidates']).not.toHaveBeenCalled();
     composer.reason.set('兩天早上就醫'); composer.submit();
@@ -158,7 +225,8 @@ describe('日曆下方的新請假流程', () => {
 
   it('補請時間只填一欄或倒置不能送出，也不把單邊時間送往候選 API', async () => {
     composer.open('makeup'); composer.chooseType('SICK'); await render();
-    composer.toggleDate(date(24)); composer.reason.set('早上就醫'); composer.leaveStart.set('09:00'); await render();
+    composer.toggleDate(date(24)); composer.reason.set('早上就醫'); composer.setPartialDay(true);
+    composer.leaveStart.set('09:00'); await render();
     expect(api['getMakeupLeaveCandidates']).not.toHaveBeenCalled();
     composer.submit(); expect(api['submitMakeupLeaveBatch']).not.toHaveBeenCalled();
     composer.leaveEnd.set('08:00'); composer.submit(); expect(composer.error()).toContain('結束時間');
@@ -169,7 +237,8 @@ describe('日曆下方的新請假流程', () => {
     fixture.componentRef.setInput('requests', [request('2026-09-24', {status: 'APPROVED', fullDay: false,
       leaveStart: '08:00:00', leaveEnd: '09:00:00'}), request('2026-09-25', {fullDay: false,
       leaveStart: '08:00:00', leaveEnd: '09:00:00'})]);
-    composer.open('makeup'); composer.chooseType('SICK'); composer.leaveStart.set('13:00'); composer.leaveEnd.set('17:00'); await render();
+    composer.open('makeup'); composer.chooseType('SICK'); composer.setPartialDay(true);
+    composer.leaveStart.set('13:00'); composer.leaveEnd.set('17:00'); await render();
     expect(composer.canSelectDate(date(24))).toBe(true);
     expect(composer.canSelectDate(date(25))).toBe(false);
     composer.leaveStart.set('08:30'); composer.leaveEnd.set('10:00'); await render();

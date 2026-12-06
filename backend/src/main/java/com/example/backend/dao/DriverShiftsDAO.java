@@ -33,6 +33,7 @@ public interface DriverShiftsDAO extends JpaRepository<DriverShiftsEntity, Long>
             where shift.driverId = :driverId and shift.workDate between :from and :to
               and shift.shiftType = com.example.backend.constants.ShiftType.WORK
               and month.status = com.example.backend.constants.ScheduleStatus.PUBLISHED
+              and shift.draftOnly = false
               and (:fullDay = true or ((shift.workStart is null or shift.workStart <= :leaveStart)
                               and (shift.workEnd is null or shift.workEnd >= :leaveEnd)))
               and not exists (select request.id from DriverLeaveRequestsEntity request

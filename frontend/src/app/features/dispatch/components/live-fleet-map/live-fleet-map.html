@@ -8,11 +8,18 @@
   <div class="fleet-map-stage">
     <header class="fleet-map-header">
       <div>
-        <h3 id="fleet-map-title">高雄配送區域地圖</h3>
+        <h3 id="fleet-map-title">{{ mapTitle() }}</h3>
       </div>
     </header>
 
-    <div #mapCanvas class="fleet-map-canvas" aria-label="高雄配送區域地圖"></div>
+    <div #mapCanvas class="fleet-map-canvas" [attr.aria-label]="mapTitle()"></div>
+
+    @if (showDriverPoints() && driverPoints().length > 0) {
+      <button type="button" class="fleet-map-focus-drivers" (click)="focusDrivers()">
+        <mat-icon aria-hidden="true">my_location</mat-icon>
+        查看司機位置
+      </button>
+    }
 
   </div>
 

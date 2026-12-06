@@ -177,7 +177,7 @@
               <table class="ui-table">
                 <thead><tr><th>日期</th><th>訂單</th><th>順序</th><th>門市</th><th>箱數</th><th>狀態</th><th>司機</th><th>車牌</th></tr></thead>
                 <tbody>
-                  @for (order of orderRows(report); track order.orderNumber) { <tr><td class="ui-mono">{{ value(order.date) }}</td><td class="ui-mono">{{ value(order.orderNumber) }}</td><td class="ui-mono">{{ value(order.sequence) }}</td><td>{{ value(order.storeName) }}</td><td class="ui-mono">{{ value(order.boxes) }}</td><td>{{ value(order.status) }}</td><td>{{ value(order.driverName) }}</td><td class="ui-mono">{{ value(order.plateNumber) }}</td></tr> } @empty { <tr><td colspan="8" class="ui-empty">這個期間沒有符合條件的訂單。</td></tr> }
+                  @for (order of orderRows(report); track order.orderId ?? $index) { <tr><td class="ui-mono">{{ value(order.date) }}</td><td class="ui-mono">{{ value(order.orderNumber) }}</td><td class="ui-mono">{{ value(order.sequence) }}</td><td>{{ value(order.storeName) }}</td><td class="ui-mono">{{ value(order.boxes) }}</td><td>{{ value(order.status) }}</td><td>{{ value(order.driverName) }}</td><td class="ui-mono">{{ value(order.plateNumber) }}</td></tr> } @empty { <tr><td colspan="8" class="ui-empty">這個期間沒有符合條件的訂單。</td></tr> }
                 </tbody>
               </table>
             </div>
@@ -288,7 +288,7 @@
                 <thead class="table-head"><tr><th>建立時間</th><th>類型</th><th>訂單</th><th>不符商品</th><th>司機</th><th>路線</th><th>異常原因</th><th>處理結果</th><th>狀態</th></tr></thead>
                 <tbody>
                   @for (row of cases; track row.exceptionId) {
-                    <tr><td class="ui-mono">{{ value(row.createdAt) }}</td><td>{{ exceptionTypeLabel(row.type) }}</td><td class="ui-mono exception-copy">{{ value(row.orderNumber) }}</td><td class="wrap-cell loading-item-summary">{{ value(row.loadingItemSummary) }}</td><td class="ui-mono">#{{ value(row.driverId) }}</td><td class="ui-mono">#{{ value(row.routeId) }}</td><td class="wrap-cell exception-copy">{{ value(row.description) }}</td><td class="wrap-cell exception-copy">{{ value(row.resolution) }}</td><td>{{ row.status === 'OPEN' ? '待處理' : row.status === 'CLOSED' ? '已結案' : value(row.status) }}</td></tr>
+                    <tr><td class="ui-mono">{{ value(row.createdAt) }}</td><td>{{ exceptionTypeLabel(row.type) }}</td><td class="ui-mono exception-copy">{{ value(row.orderNumber) }}</td><td class="wrap-cell loading-item-summary">{{ value(row.loadingItemSummary) }}</td><td>{{ exceptionDriverLabel(row.driverId) }}</td><td class="ui-mono">#{{ value(row.routeId) }}</td><td class="wrap-cell exception-copy">{{ value(row.description) }}</td><td class="wrap-cell exception-copy">{{ value(row.resolution) }}</td><td>{{ row.status === 'OPEN' ? '待處理' : row.status === 'CLOSED' ? '已結案' : value(row.status) }}</td></tr>
                     @if (row.type === 'LOADING_MISMATCH' && row.loadingItems?.length) {
                       <tr class="sub-row">
                         <td colspan="9">

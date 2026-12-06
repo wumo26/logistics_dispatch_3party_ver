@@ -1,6 +1,7 @@
 package com.example.backend.service;
 
 import com.example.backend.dao.AttendanceRecordsDAO;
+import com.example.backend.dao.DriverLeaveRequestsDAO;
 import com.example.backend.dao.DriverShiftsDAO;
 import com.example.backend.dao.DriversDAO;
 import com.example.backend.dao.EmergencyLeaveRequestsDAO;
@@ -49,7 +50,8 @@ class AttendanceMonthlyOvertimeTest {
         ScheduleMonthsEntity month = new ScheduleMonthsEntity(); month.setStatus(ScheduleStatus.PUBLISHED);
         when(months.findById(1L)).thenReturn(Optional.of(month));
         service = new AttendanceService(attendance, shifts, months, mock(DriversDAO.class),
-                mock(MileageLogsDAO.class), mock(EmergencyLeaveRequestsDAO.class), mock(WarehouseProximityService.class));
+                mock(MileageLogsDAO.class), mock(EmergencyLeaveRequestsDAO.class), mock(WarehouseProximityService.class),
+                mock(DriverTasksService.class), mock(DriverLeaveRequestsDAO.class));
         when(shifts.findById(5L)).thenReturn(Optional.of(shift));
         when(attendance.findByDriverIdAndWorkDateBetweenOrderByWorkDateAsc(
                 7L, LocalDate.of(2026, 9, 1), asOf.toLocalDate())).thenReturn(List.of(earlier, today));
@@ -92,6 +94,7 @@ class AttendanceMonthlyOvertimeTest {
     private AttendanceService service(AttendanceRecordsDAO attendance, DriverShiftsDAO shifts) {
         return new AttendanceService(attendance, shifts, mock(ScheduleMonthsDAO.class),
                 mock(DriversDAO.class), mock(MileageLogsDAO.class),
-                mock(EmergencyLeaveRequestsDAO.class), mock(WarehouseProximityService.class));
+                mock(EmergencyLeaveRequestsDAO.class), mock(WarehouseProximityService.class),
+                mock(DriverTasksService.class), mock(DriverLeaveRequestsDAO.class));
     }
 }

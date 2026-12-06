@@ -12,6 +12,7 @@ public class ScheduleMonthDTO {
     private ScheduleStatus status;
     private LocalDateTime generatedAt;
     private LocalDateTime publishedAt;
+    private boolean revisionOpen;
 
     public Long getId() {
         return id;
@@ -51,5 +52,13 @@ public class ScheduleMonthDTO {
 
     public void setPublishedAt(LocalDateTime publishedAt) {
         this.publishedAt = publishedAt;
+    }
+
+    public boolean isRevisionOpen() {
+        return revisionOpen;
+    }
+
+    public void setRevisionOpen(boolean revisionOpen) {
+        this.revisionOpen = revisionOpen;
     }
 }

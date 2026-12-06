@@ -40,7 +40,15 @@ public interface MileageLogsDAO extends JpaRepository<MileageLogsEntity, Long> {
             """)
     List<MileageLogsEntity> findOpenByVehicleForUpdate(@Param("vehicleId") Long vehicleId);
 
-    List<MileageLogsEntity> findByMileageSettledAtIsNullAndEndTimeIsNotNull();
+    @Query("""
+            select mileage.id from MileageLogsEntity mileage
+            where mileage.mileageSettledAt is null
+              and mileage.endTime is not null
+              and mileage.routeId is not null
+              and mileage.vehicleId is not null
+            order by mileage.endTime asc, mileage.id asc
+            """)
+    List<Long> findUnsettledMileageIds();
 
     /** 只取已收車且儀表讀數有效的實際里程；舊紀錄可由綁定路線確認車輛。 */
     @Query("""

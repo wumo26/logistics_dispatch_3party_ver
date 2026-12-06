@@ -25,6 +25,8 @@ public class DeliverRequestDTO {
     @PositiveOrZero(message = "缺少箱數不能小於 0")
     private Integer shortageBoxCount;
 
+    private boolean contentsShortage;
+
     @PositiveOrZero(message = "損壞箱數不能小於 0")
     private Integer damagedBoxCount;
 
@@ -59,6 +61,14 @@ public class DeliverRequestDTO {
 
     public void setShortageBoxCount(Integer shortageBoxCount) {
         this.shortageBoxCount = shortageBoxCount;
+    }
+
+    public boolean isContentsShortage() {
+        return contentsShortage;
+    }
+
+    public void setContentsShortage(boolean contentsShortage) {
+        this.contentsShortage = contentsShortage;
     }
 
     public Integer getDamagedBoxCount() {

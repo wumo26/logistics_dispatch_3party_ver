@@ -10,6 +10,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -17,10 +18,20 @@ import java.util.Optional;
 @Repository
 public interface OrdersDAO extends JpaRepository<OrdersEntity, Long> {
 
+    String NOT_HELD_BY_EXCEPTION = " and not exists (select item.id from ExceptionCasesEntity item "
+            + "where item.followUpOrderId = orders.id and item.status = com.example.backend.constants.ExceptionStatus.OPEN)";
+
     /** 鎖住交貨流程中的訂單，讓抵達、交貨與無人簽收依序執行。 */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select orders from OrdersEntity orders where orders.id = :id")
     Optional<OrdersEntity> findForUpdate(@Param("id") Long id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select orders from OrdersEntity orders where orders.deliveryDate < :today "
+            + "and orders.status in :statuses" + NOT_HELD_BY_EXCEPTION + " order by orders.id")
+    List<OrdersEntity> findExpiredForUpdate(
+            @Param("today") LocalDate today,
+            @Param("statuses") Collection<OrderStatus> statuses);
 
     /**
      * 檢查訂單編號是否已存在
@@ -33,8 +44,12 @@ public interface OrdersDAO extends JpaRepository<OrdersEntity, Long> {
      * 取消 SCHEDULED 狀態後，排過的單一樣是 CONFIRMED，只能靠 route_id 判斷排了沒，
      * 因此排車撈候選單時要同時篩狀態與 route_id，避免把已排的單重撈回來重排。
      */
+    @Query("select orders from OrdersEntity orders where orders.deliveryDate = :deliveryDate "
+            + "and orders.status = :status and orders.warehouseId = :warehouseId and orders.routeId is null"
+            + NOT_HELD_BY_EXCEPTION)
     List<OrdersEntity> findByDeliveryDateAndStatusAndWarehouseIdAndRouteIdIsNull(
-            LocalDate deliveryDate, OrderStatus status, Long warehouseId);
+            @Param("deliveryDate") LocalDate deliveryDate, @Param("status") OrderStatus status,
+            @Param("warehouseId") Long warehouseId);
 
     List<OrdersEntity> findByRouteIdOrderBySequence(Long routeId);
 
@@ -58,11 +73,30 @@ public interface OrdersDAO extends JpaRepository<OrdersEntity, Long> {
 
     List<OrdersEntity> findByRouteIdIn(List<Long> routeIds);
 
-    /** 看板日期列：一段日期內全部倉庫的訂單，不分狀態，由 Service 分組計數。 */
-    List<OrdersEntity> findByDeliveryDateBetween(LocalDate from, LocalDate to);
+    @Query("""
+            select (count(orders) > 0) from OrdersEntity orders
+            where orders.routeId = :routeId and orders.assignedDriverId = :driverId
+              and orders.status in :statuses
+              and exists (select record.id from DeliveryRecordsEntity record
+                  where record.orderId = orders.id
+                    and coalesce(record.handledAt, record.deliveredAt) >= :from
+                    and coalesce(record.handledAt, record.deliveredAt) < :to)
+            """)
+    boolean hasDeliveryOutcome(
+            @Param("routeId") Long routeId,
+            @Param("driverId") Long driverId,
+            @Param("statuses") Collection<OrderStatus> statuses,
+            @Param("from") LocalDateTime from,
+            @Param("to") LocalDateTime to);
 
-    /** 看板日期列：區間前面還沒結案的日子，補撈那幾天的全部訂單來算數量。 */
-    List<OrdersEntity> findByDeliveryDateIn(Collection<LocalDate> dates);
+    /** 看板日期列：一段日期內各倉庫的訂單，待異常中心處理的補送單另計。 */
+    @Query("select orders from OrdersEntity orders where orders.deliveryDate between :from and :to"
+            + NOT_HELD_BY_EXCEPTION)
+    List<OrdersEntity> findByDeliveryDateBetween(@Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /** 看板日期列：補撈區間前仍有調度訂單未結案的日子。 */
+    @Query("select orders from OrdersEntity orders where orders.deliveryDate in :dates" + NOT_HELD_BY_EXCEPTION)
+    List<OrdersEntity> findByDeliveryDateIn(@Param("dates") Collection<LocalDate> dates);
 
     /**
      * 看板日期列：[since, before) 之間還有未結束訂單的日期。
@@ -70,7 +104,7 @@ public interface OrdersDAO extends JpaRepository<OrdersEntity, Long> {
      */
     @Query("select distinct orders.deliveryDate from OrdersEntity orders " +
             "where orders.deliveryDate >= :since and orders.deliveryDate < :before " +
-            "and orders.status in :statuses")
+            "and orders.status in :statuses" + NOT_HELD_BY_EXCEPTION)
     List<LocalDate> findDeliveryDatesWithStatus(
             @Param("since") LocalDate since,
             @Param("before") LocalDate before,
@@ -78,7 +112,7 @@ public interface OrdersDAO extends JpaRepository<OrdersEntity, Long> {
 
     /** 看板日期列預設範圍：from 之後最晚一張有效訂單的配送日，沒有就回 null。 */
     @Query("select max(orders.deliveryDate) from OrdersEntity orders " +
-            "where orders.deliveryDate >= :from and orders.status <> :excluded")
+            "where orders.deliveryDate >= :from and orders.status <> :excluded" + NOT_HELD_BY_EXCEPTION)
     LocalDate findLatestDeliveryDate(
             @Param("from") LocalDate from,
             @Param("excluded") OrderStatus excluded);

@@ -15,6 +15,7 @@ public class DriverTasksResponse {
     private Long driverId;
     private String driverName;
     private List<RouteTask> routes;
+    private ReturnToWarehouse returnToWarehouse;
 
     public DriverTasksResponse() {
     }
@@ -63,10 +64,22 @@ public class DriverTasksResponse {
         this.routes = routes;
     }
 
+    public ReturnToWarehouse getReturnToWarehouse() {
+        return returnToWarehouse;
+    }
+
+    public void setReturnToWarehouse(ReturnToWarehouse returnToWarehouse) {
+        this.returnToWarehouse = returnToWarehouse;
+    }
+
+    public record ReturnToWarehouse(Long routeId, Warehouse warehouse) {
+    }
+
     public static class RouteTask {
 
         private Long routeId;
         private RouteStatus status;
+        private boolean preTripPassed;
         private Warehouse warehouse;
         private Vehicle vehicle;
         private Double totalDistance;
@@ -83,6 +96,7 @@ public class DriverTasksResponse {
         public RouteTask(
                 Long routeId,
                 RouteStatus status,
+                boolean preTripPassed,
                 Warehouse warehouse,
                 Vehicle vehicle,
                 Double totalDistance,
@@ -95,6 +109,7 @@ public class DriverTasksResponse {
         ) {
             this.routeId = routeId;
             this.status = status;
+            this.preTripPassed = preTripPassed;
             this.warehouse = warehouse;
             this.vehicle = vehicle;
             this.totalDistance = totalDistance;
@@ -120,6 +135,10 @@ public class DriverTasksResponse {
 
         public void setStatus(RouteStatus status) {
             this.status = status;
+        }
+
+        public boolean isPreTripPassed() {
+            return preTripPassed;
         }
 
         public Warehouse getWarehouse() {

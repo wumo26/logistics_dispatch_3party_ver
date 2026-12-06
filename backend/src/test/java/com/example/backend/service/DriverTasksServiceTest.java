@@ -3,12 +3,14 @@ package com.example.backend.service;
 import com.example.backend.constants.OrderStatus;
 import com.example.backend.constants.RouteStatus;
 import com.example.backend.dao.DriversDAO;
+import com.example.backend.dao.MileageLogsDAO;
 import com.example.backend.dao.OrdersDAO;
 import com.example.backend.dao.RoutesDAO;
 import com.example.backend.dao.StoresDAO;
 import com.example.backend.dao.VehiclesDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.entity.DriversEntity;
+import com.example.backend.entity.MileageLogsEntity;
 import com.example.backend.entity.OrderItemsEntity;
 import com.example.backend.entity.OrdersEntity;
 import com.example.backend.entity.RoutesEntity;
@@ -21,9 +23,11 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -39,7 +43,8 @@ class DriverTasksServiceTest {
         RoutesDAO routesDAO = mock(RoutesDAO.class);
         DriverTasksService service = new DriverTasksService(
                 driversDAO, routesDAO, mock(OrdersDAO.class), mock(WarehousesDAO.class),
-                mock(VehiclesDAO.class), mock(StoresDAO.class));
+                mock(VehiclesDAO.class), mock(StoresDAO.class), mock(PreTripInspectionService.class),
+                mock(MileageLogsDAO.class));
 
         DriversEntity driver = new DriversEntity();
         driver.setId(7L);
@@ -69,7 +74,8 @@ class DriverTasksServiceTest {
         VehiclesDAO vehiclesDAO = mock(VehiclesDAO.class);
         StoresDAO storesDAO = mock(StoresDAO.class);
         DriverTasksService service = new DriverTasksService(
-                driversDAO, routesDAO, ordersDAO, warehousesDAO, vehiclesDAO, storesDAO);
+                driversDAO, routesDAO, ordersDAO, warehousesDAO, vehiclesDAO, storesDAO,
+                mock(PreTripInspectionService.class), mock(MileageLogsDAO.class));
 
         DriversEntity driver = new DriversEntity();
         driver.setId(7L);
@@ -95,7 +101,7 @@ class DriverTasksServiceTest {
     }
 
     @Test
-    void 今日任務會帶出可逐項點交的實際內容物() {
+    void 今日任務仍會帶出供門市驗收的商品明細() {
         DriversDAO driversDAO = mock(DriversDAO.class);
         RoutesDAO routesDAO = mock(RoutesDAO.class);
         OrdersDAO ordersDAO = mock(OrdersDAO.class);
@@ -103,7 +109,8 @@ class DriverTasksServiceTest {
         VehiclesDAO vehiclesDAO = mock(VehiclesDAO.class);
         StoresDAO storesDAO = mock(StoresDAO.class);
         DriverTasksService service = new DriverTasksService(
-                driversDAO, routesDAO, ordersDAO, warehousesDAO, vehiclesDAO, storesDAO);
+                driversDAO, routesDAO, ordersDAO, warehousesDAO, vehiclesDAO, storesDAO,
+                mock(PreTripInspectionService.class), mock(MileageLogsDAO.class));
 
         DriversEntity driver = new DriversEntity();
         driver.setId(7L);
@@ -153,7 +160,8 @@ class DriverTasksServiceTest {
         var response = service.findToday(7L);
         var stop = response.getRoutes().getFirst().getStops().getFirst();
 
-        assertTrue(stop.getLoadingRequired());
+        assertNull(response.getReturnToWarehouse());
+        assertFalse(stop.getLoadingRequired());
         assertFalse(stop.getItemChecklistCompleted());
         assertEquals(1, stop.getItems().size());
         assertEquals("奶茶", stop.getItems().getFirst().getItemName());
@@ -168,6 +176,83 @@ class DriverTasksServiceTest {
     }
 
     @Test
+    void 回倉優先使用出車路線且收車後不再提供() {
+        DriversDAO driversDAO = mock(DriversDAO.class);
+        RoutesDAO routesDAO = mock(RoutesDAO.class);
+        WarehousesDAO warehousesDAO = mock(WarehousesDAO.class);
+        MileageLogsDAO mileageLogsDAO = mock(MileageLogsDAO.class);
+        DriverTasksService service = new DriverTasksService(
+                driversDAO, routesDAO, mock(OrdersDAO.class), warehousesDAO, mock(VehiclesDAO.class),
+                mock(StoresDAO.class), mock(PreTripInspectionService.class), mileageLogsDAO);
+
+        DriversEntity driver = new DriversEntity();
+        driver.setId(7L);
+        driver.setIsActive(true);
+        driver.setWarehouseId(1L);
+        when(driversDAO.findById(7L)).thenReturn(Optional.of(driver));
+
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Taipei"));
+        assertNull(service.findByDate(7L, today).getReturnToWarehouse());
+
+        RoutesEntity tripRoute = futureRoute(31L, today, 2L, 11L);
+        when(routesDAO.findById(31L)).thenReturn(Optional.of(tripRoute));
+        WarehousesEntity departureWarehouse = warehouse(2L, "出發倉");
+        departureWarehouse.setLat(22.63);
+        departureWarehouse.setLng(120.29);
+        when(warehousesDAO.findById(2L)).thenReturn(Optional.of(departureWarehouse));
+
+        MileageLogsEntity mileage = new MileageLogsEntity();
+        mileage.setRouteId(31L);
+        mileage.setStartTime(today.atTime(8, 0));
+        when(mileageLogsDAO.findByDriverIdAndDate(7L, today)).thenReturn(Optional.of(mileage));
+
+        var destination = service.findByDate(7L, today).getReturnToWarehouse();
+        assertEquals(31L, destination.routeId());
+        assertEquals("出發倉", destination.warehouse().getName());
+        assertEquals(22.63, destination.warehouse().getLat());
+
+        mileage.setEndTime(today.atTime(17, 0));
+        assertNull(service.findByDate(7L, today).getReturnToWarehouse());
+    }
+
+    @Test
+    void 未登記里程時只有當日已發布路線有配送紀錄才提供回倉() {
+        DriversDAO driversDAO = mock(DriversDAO.class);
+        RoutesDAO routesDAO = mock(RoutesDAO.class);
+        OrdersDAO ordersDAO = mock(OrdersDAO.class);
+        WarehousesDAO warehousesDAO = mock(WarehousesDAO.class);
+        VehiclesDAO vehiclesDAO = mock(VehiclesDAO.class);
+        DriverTasksService service = new DriverTasksService(
+                driversDAO, routesDAO, ordersDAO, warehousesDAO, vehiclesDAO, mock(StoresDAO.class),
+                mock(PreTripInspectionService.class), mock(MileageLogsDAO.class));
+
+        DriversEntity driver = new DriversEntity();
+        driver.setId(7L);
+        driver.setIsActive(true);
+        when(driversDAO.findById(7L)).thenReturn(Optional.of(driver));
+
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Taipei"));
+        RoutesEntity route = futureRoute(31L, today, 2L, 11L);
+        when(routesDAO.findByDateAndDriverIdOrderByIdAsc(today, 7L)).thenReturn(List.of(route));
+        when(vehiclesDAO.findAllById(any())).thenReturn(List.of(vehicle(11L, "ABC-1234")));
+        WarehousesEntity departureWarehouse = warehouse(2L, "出發倉");
+        departureWarehouse.setLat(22.63);
+        departureWarehouse.setLng(120.29);
+        when(warehousesDAO.findAllById(any())).thenReturn(List.of(departureWarehouse));
+        when(warehousesDAO.findById(2L)).thenReturn(Optional.of(departureWarehouse));
+
+        assertNull(service.findByDate(7L, today).getReturnToWarehouse());
+        when(ordersDAO.hasDeliveryOutcome(31L, 7L, Set.of(
+                OrderStatus.COMPLETED, OrderStatus.NO_SIGNATURE, OrderStatus.FAILED),
+                today.atStartOfDay(), today.plusDays(1).atStartOfDay())).thenReturn(true);
+
+        assertEquals(31L, service.findByDate(7L, today).getReturnToWarehouse().routeId());
+
+        route.setStatus(RouteStatus.DRAFT);
+        assertNull(service.findByDate(7L, today).getReturnToWarehouse());
+    }
+
+    @Test
     void 未來任務會依日期分組並顯示每天的出發倉庫() {
         DriversDAO driversDAO = mock(DriversDAO.class);
         RoutesDAO routesDAO = mock(RoutesDAO.class);
@@ -176,7 +261,8 @@ class DriverTasksServiceTest {
         VehiclesDAO vehiclesDAO = mock(VehiclesDAO.class);
         StoresDAO storesDAO = mock(StoresDAO.class);
         DriverTasksService service = new DriverTasksService(
-                driversDAO, routesDAO, ordersDAO, warehousesDAO, vehiclesDAO, storesDAO);
+                driversDAO, routesDAO, ordersDAO, warehousesDAO, vehiclesDAO, storesDAO,
+                mock(PreTripInspectionService.class), mock(MileageLogsDAO.class));
 
         DriversEntity driver = new DriversEntity();
         driver.setId(7L);

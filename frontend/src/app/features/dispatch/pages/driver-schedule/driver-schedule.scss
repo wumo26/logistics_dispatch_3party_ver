@@ -94,6 +94,22 @@
   outline-offset: 1px;
 }
 
+.batch-leave-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-leave-form {
+  padding: 0 16px 12px;
+  align-items: end;
+}
+
+.batch-leave-form label {
+  flex: 1 1 230px;
+}
+
 .icon-button,
 .primary-action,
 .secondary-action,
@@ -596,6 +612,22 @@ select:disabled {
   overflow-wrap: anywhere;
 }
 
+.leave-batch-dates {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 0.6875rem;
+  list-style: none;
+}
+
+.leave-batch-dates li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
 .leave-review-list article > label {
   display: grid;
   gap: 5px;
@@ -990,7 +1022,6 @@ thead th.is-sunday {
   background: transparent;
   border: 0;
   border-left: 2px solid transparent;
-  cursor: pointer;
   font: inherit;
   font-size: 0.75rem;
   font-weight: 700;
@@ -1013,8 +1044,12 @@ thead th.is-sunday {
   font-size: 0.75rem;
 }
 
-.shift-cell:hover,
-.shift-cell:focus-visible {
+button.shift-cell {
+  cursor: pointer;
+}
+
+button.shift-cell:hover,
+button.shift-cell:focus-visible {
   background: rgb(99 209 198 / 8%);
   outline: none;
 }
@@ -1029,6 +1064,11 @@ thead th.is-sunday {
 .shift-cell.is-day-off { color: #aebdff; }
 .shift-cell.is-leave { color: #f0c07a; }
 .shift-cell.is-unassigned { color: #d5a6a0; }
+.shift-cell-leave-status {
+  color: var(--text);
+  font-size: 0.625rem;
+  white-space: nowrap;
+}
 .missing-shift { color: var(--subtle); font-size: 0.75rem; }
 .no-shifts { padding: 28px; color: var(--muted); font-size: 0.8125rem; }
 .schedule-grid-scroll tbody td { position: relative; }

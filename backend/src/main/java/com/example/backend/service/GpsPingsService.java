@@ -9,29 +9,41 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 @Service
 @Transactional
 public class GpsPingsService {
 
     private static final ZoneId TAIPEI = ZoneId.of("Asia/Taipei");
+    private static final long SIMULATION_LEASE_SECONDS = 35;
+
+    private record SimulatedLocation(GpsPingDTO ping, Instant expiresAt) {}
 
     private final GpsPingsDAO gpsPingsDAO;
     private final DriversDAO driversDAO;
     private final AttendanceService attendanceService;
     private final long freshnessMinutes;
     private final long retentionYears;
+    private final boolean simulationEnabled;
+    private final ConcurrentMap<Long, SimulatedLocation> simulatedLocations = new ConcurrentHashMap<>();
 
     public GpsPingsService(
             GpsPingsDAO gpsPingsDAO,
             DriversDAO driversDAO,
             AttendanceService attendanceService,
             @Value("${app.gps.freshness-minutes:10}") long freshnessMinutes,
-            @Value("${app.gps.retention-years:5}") long retentionYears
+            @Value("${app.gps.retention-years:5}") long retentionYears,
+            @Value("${app.gps.simulation-enabled:false}") boolean simulationEnabled
     ) {
         if (freshnessMinutes <= 0) {
             throw new IllegalArgumentException("GPS有效分鐘數必須大於 0");
@@ -44,6 +56,7 @@ public class GpsPingsService {
         this.attendanceService = attendanceService;
         this.freshnessMinutes = freshnessMinutes;
         this.retentionYears = retentionYears;
+        this.simulationEnabled = simulationEnabled;
     }
 
     /**
@@ -65,6 +78,37 @@ public class GpsPingsService {
         entity.setLng(dto.getLng());
         entity.setTimestamp(LocalDateTime.now(TAIPEI));
         return toDTO(gpsPingsDAO.save(entity));
+    }
+
+    public GpsPingDTO saveSimulatedPing(Long driverId, GpsPingDTO dto) {
+        requireSimulationEnabled();
+        GpsPingDTO ping = savePing(driverId, dto);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                SimulatedLocation location = new SimulatedLocation(ping, Instant.now().plusSeconds(SIMULATION_LEASE_SECONDS));
+                simulatedLocations.compute(driverId, (id, current) ->
+                        current != null && current.ping().getId() > ping.getId() ? current : location);
+            }
+        });
+        return ping;
+    }
+
+    public void releaseSimulatedPing(Long driverId) {
+        requireSimulationEnabled();
+        simulatedLocations.remove(driverId);
+    }
+
+    /** GPS 出勤檢查會鎖定並更新出勤狀態，因此沿用類別的讀寫交易。 */
+    public Optional<GpsPingDTO> findCurrentSimulatedPosition(Long driverId) {
+        if (!simulationEnabled) {
+            return Optional.empty();
+        }
+
+        Instant now = Instant.now();
+        LocalDateTime freshnessCutoff = LocalDateTime.ofInstant(now, TAIPEI).minusMinutes(freshnessMinutes);
+        return activeSimulatedPosition(driverId, now, freshnessCutoff)
+                .filter(ping -> attendanceService.isGpsUploadAllowed(driverId));
     }
 
     @Transactional(readOnly = true)
@@ -97,12 +141,29 @@ public class GpsPingsService {
 
     /** 主管車隊地圖只取得工作中且未過期的司機位置。 */
     public List<GpsPingDTO> findLatestFleetPositions() {
-        LocalDateTime now = LocalDateTime.now(TAIPEI);
-        LocalDateTime freshnessCutoff = now.minusMinutes(freshnessMinutes);
+        Instant now = Instant.now();
+        LocalDateTime freshnessCutoff = LocalDateTime.ofInstant(now, TAIPEI).minusMinutes(freshnessMinutes);
+        simulatedLocations.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
         return gpsPingsDAO.findLatestForEachDriverSince(freshnessCutoff).stream()
                 .filter(entity -> attendanceService.isGpsUploadAllowed(entity.getDriverId()))
-                .map(this::toDTO)
+                .map(entity -> activeSimulatedPosition(entity.getDriverId(), now, freshnessCutoff)
+                        .orElseGet(() -> toDTO(entity)))
                 .toList();
+    }
+
+    private Optional<GpsPingDTO> activeSimulatedPosition(Long driverId, Instant now, LocalDateTime freshnessCutoff) {
+        SimulatedLocation simulated = simulatedLocations.get(driverId);
+        if (simulated == null || !simulated.expiresAt().isAfter(now)
+                || simulated.ping().getTimestamp().isBefore(freshnessCutoff)) {
+            return Optional.empty();
+        }
+        return Optional.of(simulated.ping());
+    }
+
+    private void requireSimulationEnabled() {
+        if (!simulationEnabled) {
+            throw new IllegalArgumentException("目前環境尚未啟用 GPS 模擬。");
+        }
     }
 
     @Transactional(readOnly = true)

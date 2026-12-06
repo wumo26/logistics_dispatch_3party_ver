@@ -18,6 +18,7 @@ public class ExceptionCaseResponse {
     private final Long sourceOrderId;
     private final String sourceOrderNumber;
     private final OrderType sourceOrderType;
+    private final Long assignedDriverId;
     private final Long deliveryRecordId;
     private final Integer expectedBoxCount;
     private final Integer deliveredBoxCount;
@@ -44,6 +45,7 @@ public class ExceptionCaseResponse {
             Long sourceOrderId,
             String sourceOrderNumber,
             OrderType sourceOrderType,
+            Long assignedDriverId,
             Long deliveryRecordId,
             Integer expectedBoxCount,
             Integer deliveredBoxCount,
@@ -69,6 +71,7 @@ public class ExceptionCaseResponse {
         this.sourceOrderId = sourceOrderId;
         this.sourceOrderNumber = sourceOrderNumber;
         this.sourceOrderType = sourceOrderType;
+        this.assignedDriverId = assignedDriverId;
         this.deliveryRecordId = deliveryRecordId;
         this.expectedBoxCount = expectedBoxCount;
         this.deliveredBoxCount = deliveredBoxCount;
@@ -114,6 +117,10 @@ public class ExceptionCaseResponse {
 
     public OrderType getSourceOrderType() {
         return sourceOrderType;
+    }
+
+    public Long getAssignedDriverId() {
+        return assignedDriverId;
     }
 
     public Long getDeliveryRecordId() {

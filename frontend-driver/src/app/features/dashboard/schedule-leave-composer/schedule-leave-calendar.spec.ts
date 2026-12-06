@@ -89,6 +89,7 @@ describe('實際日曆連動請假複選', () => {
     expect(dayCell(1).getAttribute('aria-disabled')).not.toBe('true');
     dayCell(1).click(); await render();
     expect(composer.selectedDates()).toEqual(['2026-09-01']);
+    fixture.nativeElement.querySelector('input[type=checkbox]').click(); await render();
     const inputs = fixture.nativeElement.querySelectorAll('input[type=time]') as NodeListOf<HTMLInputElement>;
     inputs[0].value = '08:00'; inputs[0].dispatchEvent(new Event('input'));
     inputs[1].value = '09:00'; inputs[1].dispatchEvent(new Event('input')); await render();

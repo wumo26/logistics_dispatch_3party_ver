@@ -369,6 +369,13 @@ describe('DispatchApiService', () => {
     });
   });
 
+  it('requests the published dispatch shifts for the selected date', () => {
+    service.getDispatchShifts('2026-12-05').subscribe();
+    const request = httpTesting.expectOne('/api/driver-schedules/dispatch-shifts?date=2026-12-05');
+    expect(request.request.method).toBe('GET');
+    request.flush([{driverId: 1, shiftType: 'WORK', clockedIn: true}]);
+  });
+
   it('uses the driver schedule endpoints with the backend request shapes', () => {
     service.getScheduleMonth('2026-09').subscribe();
     service.generateScheduleMonth('2026-09').subscribe();

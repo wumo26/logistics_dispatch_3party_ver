@@ -21,6 +21,9 @@ public class DeliveryRecordsEntity {
     @Column
     private LocalDateTime arrivedAt;
 
+    @Column(nullable = false)
+    private boolean warehouseCheckSkipped;
+
     @Column
     private LocalDateTime deliveredAt;
 
@@ -83,6 +86,14 @@ public class DeliveryRecordsEntity {
 
     public void setArrivedAt(LocalDateTime arrivedAt) {
         this.arrivedAt = arrivedAt;
+    }
+
+    public boolean isWarehouseCheckSkipped() {
+        return warehouseCheckSkipped;
+    }
+
+    public void setWarehouseCheckSkipped(boolean warehouseCheckSkipped) {
+        this.warehouseCheckSkipped = warehouseCheckSkipped;
     }
 
     public LocalDateTime getDeliveredAt() {

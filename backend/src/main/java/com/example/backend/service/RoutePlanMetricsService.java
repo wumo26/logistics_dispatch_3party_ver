@@ -1,5 +1,6 @@
 package com.example.backend.service;
 
+import com.example.backend.constants.RouteStatus;
 import com.example.backend.dao.MileageLogsDAO;
 import com.example.backend.dao.GpsPingsDAO;
 import com.example.backend.dao.OrdersDAO;
@@ -9,6 +10,7 @@ import com.example.backend.dao.VehiclesDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.dispatch.OsrmClient;
 import com.example.backend.dispatch.OsrmRouteResponse;
+import com.example.backend.dto.respones.DriverTasksResponse;
 import com.example.backend.dto.respones.FuelPriceResponse;
 import com.example.backend.dto.respones.RouteMetricsResponse;
 import com.example.backend.entity.MileageLogsEntity;
@@ -26,7 +28,6 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,6 +50,7 @@ public class RoutePlanMetricsService {
     private final GpsDistanceService gpsDistanceService;
     private final GpsPingsDAO gpsPingsDAO;
     private final VehicleMaintenanceService maintenanceService;
+    private final DriverTasksService driverTasksService;
     private final int gpsFreshnessMinutes;
 
     public RoutePlanMetricsService(
@@ -63,6 +65,7 @@ public class RoutePlanMetricsService {
             GpsDistanceService gpsDistanceService,
             GpsPingsDAO gpsPingsDAO,
             VehicleMaintenanceService maintenanceService,
+            DriverTasksService driverTasksService,
             @org.springframework.beans.factory.annotation.Value(
                     "${app.gps.freshness-minutes:10}") int gpsFreshnessMinutes
     ) {
@@ -77,6 +80,7 @@ public class RoutePlanMetricsService {
         this.gpsDistanceService = gpsDistanceService;
         this.gpsPingsDAO = gpsPingsDAO;
         this.maintenanceService = maintenanceService;
+        this.driverTasksService = driverTasksService;
         this.gpsFreshnessMinutes = gpsFreshnessMinutes;
     }
 
@@ -108,9 +112,19 @@ public class RoutePlanMetricsService {
     public RouteMetricsResponse getMetrics(Long routeId) {
         RoutesEntity route = routesDAO.findById(routeId)
                 .orElseThrow(() -> new EntityNotFoundException("找不到路線，ID：" + routeId));
-        boolean hasActiveOrders = ordersDAO.findByRouteIdOrderBySequence(route.getId()).stream()
-                .anyMatch(order -> order.getStatus().isActive());
-        PlanCalculation plan = calculatePlan(route, hasActiveOrders);
+        List<OrdersEntity> routeOrders = ordersDAO.findByRouteIdOrderBySequence(route.getId());
+        List<OrdersEntity> activeOrders = routeOrders.stream()
+                .filter(order -> order.getStatus().isActive()).toList();
+        boolean hasActiveOrders = !activeOrders.isEmpty();
+        boolean published = route.getStatus() == RouteStatus.PUBLISHED;
+        List<OrdersEntity> remaining = published ? activeOrders : activeOrders.stream()
+                .filter(order -> order.getStatus().isInDriverCustody()).toList();
+        DriverTasksResponse.Warehouse returnDestination = remaining.isEmpty()
+                ? driverTasksService.findReturnWarehouseForRoute(route, LocalDate.now(TAIPEI)).orElse(null)
+                : null;
+        PlanCalculation plan = routeOrders.isEmpty() && returnDestination != null
+                ? new PlanCalculation(0, 0, 0, null, null, null, null, null, List.of())
+                : calculatePlan(route, hasActiveOrders ? activeOrders : routeOrders);
 
         RouteMetricsResponse response = new RouteMetricsResponse();
         response.setRouteId(route.getId());
@@ -130,7 +144,7 @@ public class RoutePlanMetricsService {
         // 草稿也提供同一份預檢；只扣未完成訂單的完整含回倉路程，不寫入實際里程。
         // 全部已結單時保留歷史 plannedKm，但不能再當作另一趟待執行里程扣一次。
         response.setMaintenance(maintenanceService.summary(vehicle, hasActiveOrders ? response.getPlannedKm() : null));
-        populateLiveEta(response, route);
+        populateLiveEta(response, route, remaining, returnDestination);
 
         List<MileageLogsEntity> mileageSegments = new ArrayList<>(
                 mileageLogsDAO.findAllByRouteIdOrderByStartTimeAsc(route.getId()));
@@ -212,17 +226,17 @@ public class RoutePlanMetricsService {
     }
 
     private PlanCalculation calculatePlan(RoutesEntity route, boolean activeOnly) {
+        List<OrdersEntity> orders = ordersDAO.findByRouteIdOrderBySequence(route.getId());
+        return calculatePlan(route, activeOnly ? orders.stream().filter(order -> order.getStatus().isActive()).toList()
+                : orders);
+    }
+
+    private PlanCalculation calculatePlan(RoutesEntity route, List<OrdersEntity> orders) {
         WarehousesEntity warehouse = warehousesDAO.findById(route.getWarehouseId())
                 .orElseThrow(() -> new EntityNotFoundException(
                         "找不到路線倉庫，ID：" + route.getWarehouseId()));
         validateCoordinates(warehouse.getLat(), warehouse.getLng(), "倉庫 " + warehouse.getName());
 
-        List<OrdersEntity> orders = ordersDAO.findByRouteIdOrderBySequence(route.getId());
-        if (activeOnly) {
-            orders = orders.stream()
-                    .filter(order -> order.getStatus().isActive())
-                    .toList();
-        }
         if (orders.isEmpty()) {
             throw new IllegalArgumentException("路線 " + route.getId() + " 沒有訂單");
         }
@@ -304,12 +318,9 @@ public class RoutePlanMetricsService {
                 plannedFuelLiters, plannedFuelCost, fuelStatus, legs);
     }
 
-    private void populateLiveEta(RouteMetricsResponse response, RoutesEntity route) {
-        boolean published = route.getStatus() == com.example.backend.constants.RouteStatus.PUBLISHED;
-        List<OrdersEntity> remaining = ordersDAO.findByRouteIdOrderBySequence(route.getId()).stream()
-                .filter(order -> published ? order.getStatus().isActive() : order.getStatus().isInDriverCustody())
-                .toList();
-        if (!published && remaining.isEmpty()) {
+    private void populateLiveEta(RouteMetricsResponse response, RoutesEntity route, List<OrdersEntity> remaining,
+                                 DriverTasksResponse.Warehouse returnDestination) {
+        if (route.getStatus() != RouteStatus.PUBLISHED && remaining.isEmpty() && returnDestination == null) {
             response.setLiveEtaStatus("ROUTE_NOT_PUBLISHED");
             return;
         }
@@ -326,7 +337,7 @@ public class RoutePlanMetricsService {
         LocalDateTime now = LocalDateTime.now(TAIPEI);
         response.setGpsTimestamp(latest.getTimestamp());
         if (latest.getTimestamp().isAfter(now)
-                || Duration.between(latest.getTimestamp(), now).toMinutes() > gpsFreshnessMinutes) {
+                || latest.getTimestamp().isBefore(now.minusMinutes(gpsFreshnessMinutes))) {
             response.setLiveEtaStatus("STALE_GPS");
             return;
         }
@@ -360,6 +371,11 @@ public class RoutePlanMetricsService {
                 response.setNextOrderId(entry.getValue().getId());
                 response.setNextStoreId(store.getId());
                 response.setEstimatedNextArrivalAt(now.plusSeconds((long) Math.ceil(road.getDuration())));
+                OsrmRouteResponse.Route.Geometry geometry = road.getGeometry();
+                if (now.toLocalDate().equals(route.getDate()) && geometry != null
+                        && geometry.getCoordinates() != null && geometry.getCoordinates().length >= 2) {
+                    response.setNextStopPath(geometry.toLatLngPath());
+                }
                 firstLeg = false;
             }
             fromLat = store.getLat();
@@ -368,6 +384,14 @@ public class RoutePlanMetricsService {
         OsrmRouteResponse.Route returnRoad = osrmClient.route(
                 new double[]{fromLng, fromLat},
                 new double[]{warehouse.getLng(), warehouse.getLat()});
+        OsrmRouteResponse.Route.Geometry returnGeometry = returnRoad.getGeometry();
+        if (returnDestination != null && now.toLocalDate().equals(route.getDate())
+                && returnGeometry != null && returnGeometry.getCoordinates() != null
+                && returnGeometry.getCoordinates().length >= 2) {
+            response.setReturnToWarehousePath(returnGeometry.toLatLngPath());
+            response.setReturnWarehouseId(returnDestination.getId());
+            response.setReturnWarehouseName(returnDestination.getName());
+        }
         totalMeters += returnRoad.getDistance();
         totalSeconds += returnRoad.getDuration();
         response.setRemainingKm(totalMeters / 1000.0);

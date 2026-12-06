@@ -13,6 +13,8 @@ public class MileageLogResponse {
     private LocalDate date;
     private Integer startOdometer;
     private Integer endOdometer;
+    private Double gpsStartOdometerKm;
+    private Double gpsEndOdometerKm;
     private String startMileagePhotoUrl;
     private String endMileagePhotoUrl;
     private LocalDateTime startTime;
@@ -20,6 +22,8 @@ public class MileageLogResponse {
     private Integer actualDistance;
     private Long actualDurationMinutes;
     private Double gpsDistanceKm;
+    private Double liveDistanceKm;
+    private Double liveOdometerKm;
     private Integer vehicleCurrentOdometerKm;
     private String gpsDistanceStatus;
     private LocalDateTime mileageSettledAt;
@@ -49,6 +53,12 @@ public class MileageLogResponse {
     public Integer getEndOdometer() { return endOdometer; }
     public void setEndOdometer(Integer endOdometer) { this.endOdometer = endOdometer; }
 
+    public Double getGpsStartOdometerKm() { return gpsStartOdometerKm; }
+    public void setGpsStartOdometerKm(Double gpsStartOdometerKm) { this.gpsStartOdometerKm = gpsStartOdometerKm; }
+
+    public Double getGpsEndOdometerKm() { return gpsEndOdometerKm; }
+    public void setGpsEndOdometerKm(Double gpsEndOdometerKm) { this.gpsEndOdometerKm = gpsEndOdometerKm; }
+
     public String getStartMileagePhotoUrl() { return startMileagePhotoUrl; }
     public void setStartMileagePhotoUrl(String startMileagePhotoUrl) {
         this.startMileagePhotoUrl = startMileagePhotoUrl;
@@ -75,6 +85,12 @@ public class MileageLogResponse {
 
     public Double getGpsDistanceKm() { return gpsDistanceKm; }
     public void setGpsDistanceKm(Double gpsDistanceKm) { this.gpsDistanceKm = gpsDistanceKm; }
+
+    public Double getLiveDistanceKm() { return liveDistanceKm; }
+    public void setLiveDistanceKm(Double liveDistanceKm) { this.liveDistanceKm = liveDistanceKm; }
+
+    public Double getLiveOdometerKm() { return liveOdometerKm; }
+    public void setLiveOdometerKm(Double liveOdometerKm) { this.liveOdometerKm = liveOdometerKm; }
 
     public Integer getVehicleCurrentOdometerKm() { return vehicleCurrentOdometerKm; }
     public void setVehicleCurrentOdometerKm(Integer vehicleCurrentOdometerKm) {

@@ -20,6 +20,11 @@ public interface RoutesDAO extends JpaRepository<RoutesEntity, Long> {
     @Query("select route from RoutesEntity route where route.id = :id")
     Optional<RoutesEntity> findForUpdate(@Param("id") Long id);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select route from RoutesEntity route where route.id = "
+            + "(select orders.routeId from OrdersEntity orders where orders.id = :orderId)")
+    Optional<RoutesEntity> findForOrderForUpdate(@Param("orderId") Long orderId);
+
     List<RoutesEntity> findByDateAndWarehouseId(LocalDate date, Long warehouseId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)

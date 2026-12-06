@@ -19,4 +19,8 @@ public interface ScheduleMonthsDAO extends JpaRepository<ScheduleMonthsEntity, L
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select month from ScheduleMonthsEntity month where month.id = :id")
     Optional<ScheduleMonthsEntity> findForUpdate(@Param("id") Long id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select month from ScheduleMonthsEntity month where month.scheduleMonth = :firstDay")
+    Optional<ScheduleMonthsEntity> findForUpdateByScheduleMonth(@Param("firstDay") LocalDate firstDay);
 }

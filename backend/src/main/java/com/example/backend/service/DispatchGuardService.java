@@ -1,8 +1,8 @@
 package com.example.backend.service;
 
+import com.example.backend.constants.ScheduleStatus;
 import com.example.backend.constants.OrderStatus;
 import com.example.backend.constants.RouteStatus;
-import com.example.backend.constants.ScheduleStatus;
 import com.example.backend.constants.ShiftType;
 import com.example.backend.dao.*;
 import com.example.backend.entity.*;
@@ -11,6 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.YearMonth;
+import java.time.ZoneId;
 import java.util.*;
 
 /**
@@ -19,17 +20,20 @@ import java.util.*;
 @Service
 @Transactional(readOnly = true)
 public class DispatchGuardService {
+    private static final ZoneId TAIPEI = ZoneId.of("Asia/Taipei");
+
     private final DriverShiftsDAO driverShiftsDAO;
     private final DriversDAO driversDAO;
     private final RoutesDAO routesDAO;
     private final OrdersDAO ordersDAO;
     private final VehiclesDAO vehiclesDAO;
     private final ScheduleMonthsDAO scheduleMonthsDAO;
+    private final AttendanceRecordsDAO attendanceRecordsDAO;
 
     public DispatchGuardService(
             DriverShiftsDAO driverShiftsDAO, DriversDAO driversDAO, RoutesDAO routesDAO,
             OrdersDAO ordersDAO,
-            VehiclesDAO vehiclesDAO, ScheduleMonthsDAO scheduleMonthsDAO
+            VehiclesDAO vehiclesDAO, ScheduleMonthsDAO scheduleMonthsDAO, AttendanceRecordsDAO attendanceRecordsDAO
     ) {
         this.driverShiftsDAO = driverShiftsDAO;
         this.driversDAO = driversDAO;
@@ -37,6 +41,7 @@ public class DispatchGuardService {
         this.ordersDAO = ordersDAO;
         this.vehiclesDAO = vehiclesDAO;
         this.scheduleMonthsDAO = scheduleMonthsDAO;
+        this.attendanceRecordsDAO = attendanceRecordsDAO;
     }
 
     @Transactional
@@ -68,16 +73,15 @@ public class DispatchGuardService {
         if (routes.isEmpty()) {
             throw new IllegalArgumentException("當天沒有可發布的路線：" + date);
         }
+        boolean sameDay = date.equals(LocalDate.now(TAIPEI));
         // 班表相關資料在迴圈前一次撈完，迴圈裡只從 Map 取，不必每條路線各查一次
-        ScheduleMonthsEntity month = scheduleMonthsDAO.findByScheduleMonth(YearMonth.from(date).atDay(1)).orElse(null);
-        boolean monthPublished = false;
-        if (month != null && month.getStatus() == ScheduleStatus.PUBLISHED) {
-            monthPublished = true;
-        }
+        ScheduleMonthsEntity month = scheduleMonthsDAO.findForUpdateByScheduleMonth(YearMonth.from(date).atDay(1))
+                .orElse(null);
+        boolean monthPublished = month != null && month.getStatus() == ScheduleStatus.PUBLISHED;
         // 同一位司機同一天只有一筆班次（uk_driver_shifts_driver_date），put 不會互相蓋掉
         Map<Long, DriverShiftsEntity> shiftsEntityMap = new HashMap<>();
         for (DriverShiftsEntity shift : driverShiftsDAO.findAllByWorkDate(date)) {
-            shiftsEntityMap.put(shift.getDriverId(), shift);
+            if (!shift.isDraftOnly()) shiftsEntityMap.put(shift.getDriverId(), shift);
         }
         List<Long> driverIds = new ArrayList<>();
         for (RoutesEntity route : routes) {
@@ -127,6 +131,9 @@ public class DispatchGuardService {
                     // 月班表沒發布的情況上面已經整體列過，有發布才逐位檢查司機當天的班次
                     DriverShiftsEntity shift = shiftsEntityMap.get(route.getDriverId());
                     String reason = scheduleProblem(driver, shift, monthPublished);
+                    if (sameDay && reason == null) {
+                        reason = attendanceProblem(route.getDriverId(), date);
+                    }
                     if (reason != null) {
                         String who = label;
                         if (driver != null) {
@@ -151,6 +158,15 @@ public class DispatchGuardService {
         if (!problems.isEmpty()) {
             throw new IllegalArgumentException(date + " 發布前檢查失敗：" + String.join("；", problems));
         }
+    }
+
+    private String attendanceProblem(Long driverId, LocalDate date) {
+        // 與司機下班打卡共用出勤紀錄鎖，避免發布時司機剛好下班。
+        AttendanceRecordsEntity record = attendanceRecordsDAO.findForUpdate(driverId, date).orElse(null);
+        if (record == null || record.getClockInAt() == null) {
+            return "尚未打上班卡";
+        }
+        return record.getClockOutAt() == null ? null : "已打下班卡";
     }
 
     /**
