@@ -133,10 +133,19 @@ public class GpsPingsService {
             throw new IllegalArgumentException("司機目前不是可使用即時 GPS 的工作狀態");
         }
 
-        GpsPingsEntity latest = gpsPingsDAO.findTopByDriverIdOrderByTimestampDesc(driverId)
+        GpsPingDTO latest = findLatestTrackingPosition(driverId)
                 .orElseThrow(() -> new EntityNotFoundException("該司機尚無 GPS 紀錄"));
-        ensureFresh(latest, LocalDateTime.now(TAIPEI));
-        return toDTO(latest);
+        ensureFresh(latest.getTimestamp(), LocalDateTime.now(TAIPEI));
+        return latest;
+    }
+
+    /** 跟主管地圖選用同一個位置來源，模擬期間優先採用有效的模擬點。 */
+    @Transactional(readOnly = true)
+    public Optional<GpsPingDTO> findLatestTrackingPosition(Long driverId) {
+        Instant now = Instant.now();
+        LocalDateTime freshnessCutoff = LocalDateTime.ofInstant(now, TAIPEI).minusMinutes(freshnessMinutes);
+        return activeSimulatedPosition(driverId, now, freshnessCutoff)
+                .or(() -> gpsPingsDAO.findTopByDriverIdOrderByTimestampDesc(driverId).map(this::toDTO));
     }
 
     /** 主管車隊地圖只取得工作中且未過期的司機位置。 */
@@ -203,9 +212,8 @@ public class GpsPingsService {
         }
     }
 
-    private void ensureFresh(GpsPingsEntity entity, LocalDateTime now) {
-        if (entity.getTimestamp() == null
-                || entity.getTimestamp().isBefore(now.minusMinutes(freshnessMinutes))) {
+    private void ensureFresh(LocalDateTime timestamp, LocalDateTime now) {
+        if (timestamp == null || timestamp.isBefore(now.minusMinutes(freshnessMinutes))) {
             throw new IllegalArgumentException(
                     "司機 GPS 已超過 " + freshnessMinutes + " 分鐘未更新"
             );

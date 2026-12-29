@@ -83,7 +83,7 @@
         }
         @switch (selectedSheet()) {
           @case ('delivery-quality') {
-            <p class="sheet-note">按到期應配送訂單列出司機交貨紀錄；「未結訂單異常」包含超過收貨截止仍未交付，及逾期才交付的訂單。應送以訂單箱數為準，實送依交貨紀錄，無人簽收記 0 箱。缺少實送紀錄顯示「--」，不當作 0 箱或門市驗收。</p>
+            <p class="sheet-note">已交貨、已回報無人簽收或已到收貨截止的訂單會列入配送結果。「未結訂單異常」包含超過收貨截止仍未交付，以及逾期才交付的訂單。應送依訂單箱數，實送依交貨紀錄，無人簽收記 0 箱，缺少實送紀錄顯示「--」。</p>
             @if (report.outcomes) {
               <div class="ui-panel ui-table-wrap">
                 <table class="ui-table">
@@ -91,7 +91,7 @@
                   <tbody>
                     @for (row of outcomeRows(report); track row.orderId) {
                       <tr><td class="ui-mono">{{ row.date }}<small>{{ row.orderNumber }}</small></td><td>{{ row.warehouseName }}<small>{{ row.storeName }}</small></td><td>{{ deliveryResult(row) }}@if (overdueResult(row); as overdue) { <small>{{ overdue }}</small> }</td><td>{{ arrivalResult(row) }}</td><td class="ui-mono">{{ value(row.windowStart) }}<small>至 {{ value(row.windowEnd) }}</small></td><td class="ui-mono">{{ value(row.arrivedAt) }}</td><td class="ui-mono">{{ value(row.deliveredAt) }}</td><td class="ui-mono">{{ value(expectedDeliveryBoxes(row)) }}</td><td class="ui-mono">{{ value(actualDeliveryBoxes(row)) }}</td></tr>
-                    } @empty { <tr><td colspan="9" class="ui-empty">此項目沒有符合條件的到期訂單。</td></tr> }
+                    } @empty { <tr><td colspan="9" class="ui-empty">此項目沒有符合條件的配送訂單。</td></tr> }
                   </tbody>
                 </table>
               </div>
@@ -113,14 +113,14 @@
             } @else { <p class="ui-empty">補送明細未載入，請重新預覽。</p> }
           }
           @case ('loading-quality') {
-            <p class="sheet-note">倉庫依訂單出貨倉庫歸屬。下方可展開逐項點交數量與不符原因；不代表原料品質檢驗。</p>
+            <p class="sheet-note">此頁供查閱舊版倉庫點交。可展開訂單查看已記錄的點交數量與異常原因。</p>
             @if (report.outcomes) {
               @if (!storeId() && !driverId()) {
                 <div class="ui-panel ui-table-wrap">
                   <table class="ui-table">
-                    <thead><tr><th>出貨倉庫</th><th>已點交</th><th>相符</th><th>不符</th><th>相符率</th><th>到期未排車</th></tr></thead>
+                    <thead><tr><th>出貨倉庫</th><th>已點交</th><th>相符</th><th>不符</th><th>相符率</th></tr></thead>
                     <tbody>
-                      @for (row of report.outcomes.warehouses; track row.warehouseId) { <tr><td>{{ row.warehouseName }}</td><td class="ui-mono">{{ row.loading.checkedOrders }}</td><td class="ui-mono">{{ row.loading.matchedOrders }}</td><td class="ui-mono">{{ row.loading.mismatchedOrders }}</td><td class="ui-mono">{{ percent(row.loading.matchRate) }}</td><td class="ui-mono">{{ row.loading.dueUnassignedOrders }}</td></tr> }
+                      @for (row of report.outcomes.warehouses; track row.warehouseId) { <tr><td>{{ row.warehouseName }}</td><td class="ui-mono">{{ row.loading.checkedOrders }}</td><td class="ui-mono">{{ row.loading.matchedOrders }}</td><td class="ui-mono">{{ row.loading.mismatchedOrders }}</td><td class="ui-mono">{{ percent(row.loading.matchRate) }}</td></tr> }
                     </tbody>
                   </table>
                 </div>
@@ -148,7 +148,7 @@
                           </details>
                         </td>
                       </tr>
-                    } @empty { <tr><td colspan="5" class="ui-empty">此項目沒有符合條件的點交或待排車訂單。</td></tr> }
+                    } @empty { <tr><td colspan="5" class="ui-empty">此期間沒有符合條件的舊版點交紀錄。</td></tr> }
                   </tbody>
                 </table>
               </div>

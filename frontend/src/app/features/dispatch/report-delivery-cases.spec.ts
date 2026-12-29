@@ -4,11 +4,12 @@ describe('Cumulative and current report case categories', () => {
   it.each(['OPEN', 'CLOSED'])('includes %s cases in their cumulative category', status => {
     const rows = [
       {type: 'NO_SIGNATURE', status}, {type: 'LOADING_MISMATCH', status},
-      {type: 'DRIVER_REPORT', status}, {type: 'SHORTAGE', status}, {type: 'PHONE_HANDLED', status},
+      {type: 'DRIVER_REPORT', status}, {type: 'SHORTAGE', status}, {type: 'DAMAGE', status},
+      {type: 'SHORTAGE_AND_DAMAGE', status}, {type: 'PHONE_HANDLED', status},
     ];
     const counts = CUMULATIVE_ISSUE_CATEGORIES.map(category => rows.filter(row => matchesReportCase(row, category.id)).length);
-    expect(counts).toEqual([1, 1]);
-    expect(counts.reduce((sum, value) => sum + value, 0)).toBe(2);
+    expect(counts).toEqual([1, 3]);
+    expect(counts.reduce((sum, value) => sum + value, 0)).toBe(4);
   });
 
   it.each(['no-signature', 'loading-mismatch', 'other-open'])('preserves the old pending-only metric %s', metric => {

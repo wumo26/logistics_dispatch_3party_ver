@@ -27,7 +27,8 @@ const outcomes = (): ReportOutcomesDto => {
     safety: {assignedRoutes: 3, inspectedRoutes: 2, passedRoutes: 1, failedRoutes: 1, missingInspectionRoutes: 1, inspectionPassRate: 50},
     recovery: {attemptedOrders: 3, recoveryOrders: 2, attemptedRecoveryOrders: 1, deliveredRecoveryOrders: 1, outstandingRecoveryOrders: 1, recoveryShare: 100 / 3},
     warehouses: [{warehouseId: 1, warehouseName: '左營倉', delivery, loading, problems},
-      {warehouseId: 2, warehouseName: '台南倉', delivery, loading: {...loading, checkedOrders: 0, matchedOrders: 0, matchRate: null}, problems}],
+      {warehouseId: 2, warehouseName: '台南倉', delivery: {...delivery, dueOrders: 0, fullOrders: 0, fullDeliveryRate: null},
+        loading: {...loading, checkedOrders: 0, matchedOrders: 0, matchRate: null}, problems}],
     daily: [{date: '2026-09-28', dueOrders: 4, fullOrders: 2}], orders: [
       {orderId: 10, date: '2026-09-28', due: true, noSignature: false, delivered: false, deliveredAt: null,
         windowEnd: '2026-09-28T18:00:00', status: 'IN_DELIVERY'} as ReportOrderOutcomeDto,
@@ -45,13 +46,14 @@ describe('OperationReport purpose-specific visualizations', () => {
     vi.useFakeTimers({toFake: ['Date']}); vi.setSystemTime(new Date('2026-09-28T12:00:00Z'));
     navigate = vi.fn(() => Promise.resolve(true));
     api = {getReportPerformance: vi.fn(() => of(performance())), getReportOutcomes: vi.fn(() => of(outcomes())),
-      getReportExceptions: vi.fn(() => of({recordedCases: 6, openCases: 4, closedCases: 2, cases: [
+      getReportExceptions: vi.fn(() => of({recordedCases: 7, openCases: 4, closedCases: 3, cases: [
         {exceptionId: 1, type: 'NO_SIGNATURE', status: 'OPEN', createdAt: '2026-09-28T08:00:00'},
         {exceptionId: 2, type: 'DRIVER_REPORT', status: 'CLOSED', createdAt: '2026-09-28T09:00:00'},
         {exceptionId: 3, type: 'SHORTAGE', status: 'OPEN', createdAt: '2026-09-28T10:00:00'},
         {exceptionId: 4, type: 'LOADING_MISMATCH', status: 'OPEN', createdAt: '2026-09-28T11:00:00'},
         {exceptionId: 5, type: 'PHONE_HANDLED', status: 'CLOSED', createdAt: '2026-09-28T12:00:00'},
         {exceptionId: 6, type: 'DAMAGE', status: 'OPEN', createdAt: '2026-09-28T13:00:00'},
+        {exceptionId: 7, type: 'SHORTAGE_AND_DAMAGE', status: 'CLOSED', createdAt: '2026-09-28T14:00:00'},
       ]}))};
     TestBed.configureTestingModule({imports: [OperationReport], providers: [
       {provide: Router, useValue: {navigate}}, {provide: DispatchApiService, useValue: api}]});
@@ -84,8 +86,8 @@ describe('OperationReport purpose-specific visualizations', () => {
     expect(text('#people .rate-card')).toContain('75');
     expect(text('#fleet .score-item')).toContain('2次');
     expect(text('#orders .score-item')).toContain('50.0%');
-    expect(text('#exceptions .score-item')).toContain('4件');
-    expect(text('#warehouses .score-item')).toContain('66.7%');
+    expect(text('#exceptions .score-item')).toContain('6件');
+    expect(text('#warehouses .score-item')).toContain('50.0%');
     expect(fixture.componentInstance.tripBuckets()?.[3]).toMatchObject({from: '2026-09-21', to: '2026-09-27', count: 2});
     expect(fixture.componentInstance.orderBuckets()?.[3]).toMatchObject({count: 2, other: 2});
     expect(fixture.nativeElement.querySelector('#fleet .chart-empty')).toBeNull();
@@ -150,7 +152,7 @@ describe('OperationReport purpose-specific visualizations', () => {
       queryParams: {from: query.from, to: query.to, sheet: 'delivery-quality'}});
     click('.warehouse-comparison button');
     expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {
-      queryParams: {from: query.from, to: query.to, sheet: 'loading-quality', warehouseId: 1}});
+      queryParams: {from: query.from, to: query.to, sheet: 'delivery-quality', warehouseId: 1}});
   });
 
   it.each([
@@ -201,19 +203,20 @@ describe('OperationReport purpose-specific visualizations', () => {
   it('charts complete deliveries against the remaining due orders, not order status', () => {
     expect(fixture.componentInstance.orderBuckets()?.[0]).toMatchObject({count: 2, other: 2});
     const bar = fixture.nativeElement.querySelector('#orders .column');
-    expect(bar.getAttribute('aria-label')).toContain('完整 2／到期 4 筆');
+    expect(bar.getAttribute('aria-label')).toContain('完整 2／統計 4 筆');
     expect((bar.querySelector('.column-fill') as HTMLElement).style.height).toBe('50%');
     expect((bar.querySelector('.column-other') as HTMLElement).style.height).toBe('50%');
     bar.click();
     expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {queryParams: {from: '2026-09-28', to: '2026-09-28', sheet: 'delivery-quality'}});
   });
-  it('uses exactly three colored categories and totals their counts on the left', () => {
-    expect(text('#exceptions .score-item')).toContain('本期累積異常4件');
-    expect(fixture.componentInstance.issueTiles()?.map(tile => tile.value)).toEqual([1, 1, 2]);
-    expect(fixture.componentInstance.issueTotal()).toBe(4);
+  it('counts each delivery discrepancy once and excludes legacy warehouse checks', () => {
+    expect(text('#exceptions .score-item')).toContain('本期累積異常6件');
+    expect(fixture.componentInstance.issueTiles()?.map(tile => tile.value)).toEqual([1, 3, 2]);
+    expect(fixture.componentInstance.issueTotal()).toBe(6);
     expect(fixture.nativeElement.querySelectorAll('#exceptions .issue-column')).toHaveLength(3);
     expect(text('#exceptions')).toContain('無人簽收');
-    expect(text('#exceptions')).toContain('倉庫點交不符');
+    expect(text('#exceptions')).not.toContain('倉庫點交不符');
+    expect(text('#exceptions')).toContain('貨損或短缺');
     expect(text('#exceptions')).toContain('未結訂單異常');
     expect(text('#exceptions')).not.toContain('其他異常通報');
     expect(text('#exceptions .chart-heading')).toContain('累積異常案件區分');
@@ -221,7 +224,8 @@ describe('OperationReport purpose-specific visualizations', () => {
     click('#exceptions .row-link');
     expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {queryParams: {from: '2026-09-28', to: '2026-10-04', sheet: 'exceptions'}});
     click('#exceptions .issue-column:nth-child(2)');
-    expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {queryParams: {from: '2026-09-28', to: '2026-10-04', sheet: 'exceptions', metric: 'all-loading-mismatch'}});
+    expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {queryParams: {from: '2026-09-28', to: '2026-10-04', sheet: 'exceptions', metric: 'all-delivery-discrepancies'}});
+    expect(text('#exceptions .issue-column:nth-child(2) .issue-fill')).toContain('3件');
     click('#exceptions .issue-column:nth-child(3)');
     expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {queryParams: {from: '2026-09-28', to: '2026-10-04', sheet: 'delivery-quality', metric: 'overdue-unsettled'}});
     expect(text('#exceptions .issue-column:nth-child(3) .issue-fill')).toContain('2件');
@@ -233,9 +237,9 @@ describe('OperationReport purpose-specific visualizations', () => {
       cases: fixture.componentInstance.exceptionCases()!.map(row => ({...row, status: 'CLOSED'}))}}));
     fixture.detectChanges();
     expect(fixture.componentInstance.issueTiles()?.map(tile => tile.value)).toEqual(values);
-    expect(text('#exceptions .score-item')).toContain('4件');
+    expect(text('#exceptions .score-item')).toContain('6件');
     expect(fixture.nativeElement.querySelectorAll('#exceptions .issue-column')).toHaveLength(3);
-    expect((values ?? []).reduce<number>((sum, value) => sum + (value ?? 0), 0)).toBe(4);
+    expect((values ?? []).reduce<number>((sum, value) => sum + (value ?? 0), 0)).toBe(6);
   });
   it('does not show an intrusive demo-data banner in the summary', () => {
     const d = outcomes();
@@ -243,13 +247,14 @@ describe('OperationReport purpose-specific visualizations', () => {
     update(d);
     expect(fixture.nativeElement.querySelector('[role="note"]')).toBeNull();
   });
-  it('compares all warehouses and shows no track for an undefined rate', () => {
+  it('compares warehouses by complete deliveries and links to delivery records', () => {
     expect(text('#warehouses')).toContain('左營倉'); expect(text('#warehouses')).toContain('台南倉');
-    expect(text('#warehouses .score-item')).toContain('66.7%');
+    expect(text('#warehouses .score-item')).toContain('50.0%');
+    expect(text('#warehouses')).not.toContain('點交');
     expect(fixture.nativeElement.querySelectorAll('.warehouse-track')).toHaveLength(1);
-    expect(text('.warehouse-no-data')).toContain('尚無點交紀錄');
+    expect(text('.warehouse-no-data')).toContain('尚無可統計的訂單');
     click('.warehouse-comparison button');
-    expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {queryParams: {from: '2026-09-28', to: '2026-10-04', sheet: 'loading-quality', warehouseId: 1}});
+    expect(navigate).toHaveBeenLastCalledWith(['/dispatch/history'], {queryParams: {from: '2026-09-28', to: '2026-10-04', sheet: 'delivery-quality', warehouseId: 1}});
   });
   it('deep links each personnel circle and distance metric to their exact rows', () => {
     for (const [i, metric] of ['clocked-in', 'on-time', 'overtime'].entries()) {
@@ -268,7 +273,7 @@ describe('OperationReport purpose-specific visualizations', () => {
     update(d);
     expect(fixture.nativeElement.querySelectorAll('.rate-ring.is-empty')).toHaveLength(3);
     expect(text('#fleet .chart-empty')).toContain('無出車紀錄');
-    expect(text('#orders .chart-empty')).toContain('無到期應配送訂單');
+    expect(text('#orders .chart-empty')).toContain('尚無可統計的配送訂單');
     expect(text('#exceptions .chart-empty')).toContain('未登錄異常案件');
     expect(fixture.nativeElement.querySelector('.issue-fill')).toBeNull();
     expect(text('#fleet')).not.toContain('0 km');
@@ -284,7 +289,7 @@ describe('OperationReport purpose-specific visualizations', () => {
     const notes = fixture.nativeElement.querySelector('details.scope-note') as HTMLDetailsElement;
     expect(notes.open).toBe(false);
     for (const claim of ['不平均各倉百分比', '不是補送出車率', '不能據此認定主管派錯單',
-      '不是客戶承諾準時交付率', '不代表收件人身分', '不能計算原料品質率']) expect(notes.textContent).toContain(claim);
+      '不是客戶承諾準時交付率', '不代表收件人身分', '各倉完整交付率依訂單的出貨倉庫分組']) expect(notes.textContent).toContain(claim);
   });
   it('keeps functioning sections when outcomes fail and provides recovery retry', () => {
     api.getReportOutcomes.mockReturnValue(throwError(() => new Error('503')));
@@ -309,21 +314,22 @@ describe('OperationReport purpose-specific visualizations', () => {
     expect(text('#orders .score-item')).toContain('50.0%');
     expect(fixture.nativeElement.querySelector('.data-alert')).not.toBeNull();
   });
-  it('does not classify on-time completions or future unfinished orders as overdue incidents', () => {
+  it('keeps successful, future and legacy warehouse outcomes out of overdue incidents', () => {
     const d = outcomes(); d.orders.push(
       {...d.orders[0], orderId: 12, date: '2026-09-28', deliveredAt: '2026-09-28T17:00:00', delivered: true,
         status: 'COMPLETED'} as ReportOrderOutcomeDto,
       {...d.orders[0], orderId: 13, due: false, date: '2026-10-05', status: 'CONFIRMED'} as ReportOrderOutcomeDto,
       {...d.orders[0], orderId: 14, status: 'COMPLETED', deliveredAt: null} as ReportOrderOutcomeDto,
+      {...d.orders[0], orderId: 15, status: 'FAILED', loadingMismatch: true} as ReportOrderOutcomeDto,
     );
     update(d);
-    expect(fixture.componentInstance.issueTiles()?.map(tile => tile.value)).toEqual([1, 1, 2]);
-    expect(fixture.componentInstance.issueTotal()).toBe(4);
+    expect(fixture.componentInstance.issueTiles()?.map(tile => tile.value)).toEqual([1, 3, 2]);
+    expect(fixture.componentInstance.issueTotal()).toBe(6);
   });
-  it('does not invent a three-category total when delivery evidence fails', () => {
+  it('does not show a cumulative total when delivery evidence fails', () => {
     api.getReportOutcomes.mockReturnValue(throwError(() => new Error('503')));
     click('.period-tabs button'); fixture.detectChanges();
-    expect(fixture.componentInstance.issueTiles()?.map(tile => tile.value)).toEqual([1, 1, null]);
+    expect(fixture.componentInstance.issueTiles()?.map(tile => tile.value)).toEqual([1, 3, null]);
     expect(fixture.componentInstance.issueTotal()).toBeNull();
     expect(text('#exceptions .score-item')).toContain('—');
     expect(fixture.nativeElement.querySelector('.data-alert')).not.toBeNull();
@@ -370,7 +376,7 @@ describe('OperationReport purpose-specific visualizations', () => {
     d.delivery.dueOrders = 6; d.delivery.fullOrders = 3; update(d);
     expect(fixture.componentInstance.orderBuckets()).toHaveLength(6);
     expect(fixture.componentInstance.orderBuckets()?.reduce((sum, b) => sum + b.count + b.other, 0)).toBe(4);
-    expect(text('#orders .score-item')).toContain('完整 3 / 到期應配送 6');
+    expect(text('#orders .score-item')).toContain('完整 3 / 統計訂單 6');
     click('[aria-label="下一期"]'); fixture.detectChanges();
     expect(text('.period-stepper strong')).toBe('2026/10/05 — 2026/10/11');
   });

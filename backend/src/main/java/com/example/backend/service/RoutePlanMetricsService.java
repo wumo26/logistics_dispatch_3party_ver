@@ -2,7 +2,6 @@ package com.example.backend.service;
 
 import com.example.backend.constants.RouteStatus;
 import com.example.backend.dao.MileageLogsDAO;
-import com.example.backend.dao.GpsPingsDAO;
 import com.example.backend.dao.OrdersDAO;
 import com.example.backend.dao.RoutesDAO;
 import com.example.backend.dao.StoresDAO;
@@ -10,11 +9,11 @@ import com.example.backend.dao.VehiclesDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.dispatch.OsrmClient;
 import com.example.backend.dispatch.OsrmRouteResponse;
+import com.example.backend.dto.request.GpsPingDTO;
 import com.example.backend.dto.respones.DriverTasksResponse;
 import com.example.backend.dto.respones.FuelPriceResponse;
 import com.example.backend.dto.respones.RouteMetricsResponse;
 import com.example.backend.entity.MileageLogsEntity;
-import com.example.backend.entity.GpsPingsEntity;
 import com.example.backend.entity.OrdersEntity;
 import com.example.backend.entity.RoutesEntity;
 import com.example.backend.entity.StoresEntity;
@@ -48,7 +47,7 @@ public class RoutePlanMetricsService {
     private final OsrmClient osrmClient;
     private final FuelPriceService fuelPriceService;
     private final GpsDistanceService gpsDistanceService;
-    private final GpsPingsDAO gpsPingsDAO;
+    private final GpsPingsService gpsPingsService;
     private final VehicleMaintenanceService maintenanceService;
     private final DriverTasksService driverTasksService;
     private final int gpsFreshnessMinutes;
@@ -63,7 +62,7 @@ public class RoutePlanMetricsService {
             OsrmClient osrmClient,
             FuelPriceService fuelPriceService,
             GpsDistanceService gpsDistanceService,
-            GpsPingsDAO gpsPingsDAO,
+            GpsPingsService gpsPingsService,
             VehicleMaintenanceService maintenanceService,
             DriverTasksService driverTasksService,
             @org.springframework.beans.factory.annotation.Value(
@@ -78,7 +77,7 @@ public class RoutePlanMetricsService {
         this.osrmClient = osrmClient;
         this.fuelPriceService = fuelPriceService;
         this.gpsDistanceService = gpsDistanceService;
-        this.gpsPingsDAO = gpsPingsDAO;
+        this.gpsPingsService = gpsPingsService;
         this.maintenanceService = maintenanceService;
         this.driverTasksService = driverTasksService;
         this.gpsFreshnessMinutes = gpsFreshnessMinutes;
@@ -328,7 +327,7 @@ public class RoutePlanMetricsService {
             response.setLiveEtaStatus("NO_DRIVER");
             return;
         }
-        GpsPingsEntity latest = gpsPingsDAO.findTopByDriverIdOrderByTimestampDesc(route.getDriverId())
+        GpsPingDTO latest = gpsPingsService.findLatestTrackingPosition(route.getDriverId())
                 .orElse(null);
         if (latest == null) {
             response.setLiveEtaStatus("NO_GPS");

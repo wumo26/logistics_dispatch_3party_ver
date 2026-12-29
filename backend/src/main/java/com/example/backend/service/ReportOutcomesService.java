@@ -129,7 +129,7 @@ public class ReportOutcomesService {
         var unknown = observations.stream().filter(o -> !knownWarehouses.contains(o.order().getWarehouseId())).toList();
         if (warehouseId == null && !unknown.isEmpty())
             byWarehouse.add(new WarehouseOutcome(null, "未歸屬倉庫", delivery(unknown), loading(unknown), problems(unknown)));
-        var byDay = observations.stream().filter(Observation::due)
+        var byDay = observations.stream().filter(Observation::includedInDeliveryReport)
                 .collect(Collectors.groupingBy(o -> o.order().getDeliveryDate(), TreeMap::new, Collectors.toList()));
         List<DeliveryDay> daily = byDay.entrySet().stream().map(e ->
                 new DeliveryDay(e.getKey(), e.getValue().size(), count(e.getValue(), Observation::full))).toList();
@@ -208,7 +208,12 @@ public class ReportOutcomesService {
     private record Observation(OrdersEntity order, boolean due, boolean windowKnown, boolean delivered,
             boolean full, boolean withinWindow, boolean late, boolean early, boolean missingArrival,
             boolean missingQuality, boolean assessed, boolean shortage, boolean damaged, boolean noSignature,
-            boolean loaded, boolean mismatch, boolean missingLoading) {}
+            boolean loaded, boolean mismatch, boolean missingLoading) {
+        // 已有交貨結果的訂單立即納入。尚未處理的訂單等到收貨截止才計入。
+        boolean includedInDeliveryReport() {
+            return delivered || noSignature || due;
+        }
+    }
 
     private static Observation observe(OrdersEntity order, StoresEntity store, DeliveryRecordsEntity record,
             Set<Long> mismatches, Set<Long> shortages, LocalDateTime now) {
@@ -270,7 +275,7 @@ public class ReportOutcomesService {
     private static Double rate(int numerator, int denominator) { return denominator == 0 ? null : numerator * 100.0 / denominator; }
 
     private static Delivery delivery(List<Observation> observations) {
-        var rows = observations.stream().filter(Observation::due).toList();
+        var rows = observations.stream().filter(Observation::includedInDeliveryReport).toList();
         int delivered = count(rows, Observation::delivered), full = count(rows, Observation::full);
         int eligible = count(rows, Observation::windowKnown), within = count(rows, Observation::withinWindow);
         return new Delivery(rows.size(), delivered, full, rows.size() - delivered, eligible, within,
@@ -288,7 +293,7 @@ public class ReportOutcomesService {
     }
 
     private static Problems problems(List<Observation> observations) {
-        var rows = observations.stream().filter(Observation::due).toList();
+        var rows = observations.stream().filter(Observation::includedInDeliveryReport).toList();
         int assessed = count(rows, Observation::assessed);
         int affected = count(rows, o -> o.assessed() && (o.shortage() || o.damaged() || o.noSignature()));
         return new Problems(assessed, affected, count(rows, Observation::shortage), count(rows, Observation::damaged),

@@ -108,7 +108,7 @@ const SHEETS: ReadonlyArray<{id: PreviewSheet; label: string; icon: string}> = [
   {id: 'attendance', label: '司機打卡', icon: 'badge'},
   {id: 'recovery', label: '補送追蹤', icon: 'restart_alt'},
   {id: 'delivery-quality', label: '配送結果', icon: 'fact_check'},
-  {id: 'loading-quality', label: '出貨點交', icon: 'inventory'},
+  {id: 'loading-quality', label: '舊版點交', icon: 'inventory'},
   {id: 'vehicles', label: '車輛使用', icon: 'local_shipping'},
   {id: 'warehouses', label: '倉庫門市', icon: 'warehouse'},
   {id: 'stores', label: '門市表現', icon: 'storefront'},
@@ -127,7 +127,7 @@ const METRICS: Partial<Record<PreviewSheet, {id: string; label: string}[]>> = {
     {id: 'within-window', label: '收貨時段內抵達'}, {id: 'late-arrival', label: '逾時抵達'},
     {id: 'no-signature', label: '無人簽收'}, {id: 'overdue-unsettled', label: '未結訂單異常'}],
   'loading-quality': [{id: 'matched', label: '點交相符'}, {id: 'mismatched', label: '點交不符'},
-    {id: 'missing-loading', label: '點交紀錄缺漏'}, {id: 'unassigned', label: '到期未排車'}],
+    {id: 'missing-loading', label: '點交紀錄缺漏'}],
   exceptions: REPORT_CASE_METRICS.map(({id, label}) => ({id, label})),
 };
 
@@ -458,7 +458,7 @@ export class ReportHistory implements OnInit, OnDestroy {
 
   protected exceptionTypeLabel(type: unknown): string {
     const labels: Record<string, string> = {NO_SIGNATURE: '無人簽收回報', DRIVER_REPORT: '司機現場通報',
-      SHORTAGE: '交貨差異回報', DAMAGE: '交貨差異回報', SHORTAGE_AND_DAMAGE: '交貨差異回報',
+      SHORTAGE: '貨物短缺', DAMAGE: '貨損', SHORTAGE_AND_DAMAGE: '貨損及短缺',
       PHONE_HANDLED: '電話處理補登', LOADING_MISMATCH: '倉庫點交不符',
       UNSETTLED_ORDER: '配送未達'};
     return typeof type === 'string' ? labels[type] ?? type : '--';
@@ -493,12 +493,11 @@ export class ReportHistory implements OnInit, OnDestroy {
             case 'matched': return row.loadingMatched;
             case 'mismatched': return row.loadingMismatch;
             case 'missing-loading': return row.missingLoading;
-            case 'unassigned': return row.dueUnassigned;
-            default: return row.loadingMatched || row.loadingMismatch || row.missingLoading || row.dueUnassigned;
+            default: return row.loadingMatched || row.loadingMismatch || row.missingLoading;
           }
         }
         if (metric === 'overdue-unsettled') return isOverdueUnsettledOrder(row);
-        if (!row.due || row.status === 'PENDING_CONFIRM') return false;
+        if (row.status === 'PENDING_CONFIRM' || !(row.due || row.delivered || row.noSignature)) return false;
         switch (metric) {
           case 'full': return row.full;
           case 'incomplete': return row.delivered && !row.full && !row.missingQuality;
@@ -559,7 +558,7 @@ export class ReportHistory implements OnInit, OnDestroy {
       : row.late ? '逾時抵達' : row.early ? '提早抵達' : '抵達未記錄';
   }
   protected loadingResult(row: ReportOrderOutcomeDto): string {
-    return row.loadingMismatch ? '點交不符' : row.loadingMatched ? '點交相符' : row.dueUnassigned ? '到期未排車' : '點交紀錄缺漏';
+    return row.loadingMismatch ? '點交不符' : row.loadingMatched ? '點交相符' : '點交紀錄缺漏';
   }
 
   protected loadingItemsForOutcome(row: ReportOrderOutcomeDto, report: ReportPreview): ReportLoadingItem[] {

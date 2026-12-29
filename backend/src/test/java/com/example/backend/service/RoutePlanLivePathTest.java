@@ -3,7 +3,6 @@ package com.example.backend.service;
 import com.example.backend.constants.OrderStatus;
 import com.example.backend.constants.RouteStatus;
 import com.example.backend.dao.DriversDAO;
-import com.example.backend.dao.GpsPingsDAO;
 import com.example.backend.dao.MileageLogsDAO;
 import com.example.backend.dao.OrdersDAO;
 import com.example.backend.dao.RoutesDAO;
@@ -12,7 +11,7 @@ import com.example.backend.dao.VehiclesDAO;
 import com.example.backend.dao.WarehousesDAO;
 import com.example.backend.dispatch.OsrmClient;
 import com.example.backend.dispatch.OsrmRouteResponse;
-import com.example.backend.entity.GpsPingsEntity;
+import com.example.backend.dto.request.GpsPingDTO;
 import com.example.backend.entity.MileageLogsEntity;
 import com.example.backend.entity.OrdersEntity;
 import com.example.backend.entity.RoutesEntity;
@@ -51,7 +50,7 @@ class RoutePlanLivePathTest {
     private final WarehousesDAO warehouses = mock(WarehousesDAO.class);
     private final StoresDAO stores = mock(StoresDAO.class);
     private final VehiclesDAO vehicles = mock(VehiclesDAO.class);
-    private final GpsPingsDAO gps = mock(GpsPingsDAO.class);
+    private final GpsPingsService gps = mock(GpsPingsService.class);
     private final OsrmClient osrm = mock(OsrmClient.class);
     private final MileageLogsDAO mileage = mock(MileageLogsDAO.class);
     private final GpsDistanceService gpsDistance = mock(GpsDistanceService.class);
@@ -62,7 +61,7 @@ class RoutePlanLivePathTest {
             gpsDistance, gps, mock(VehicleMaintenanceService.class), driverTasks, 10);
 
     private final RoutesEntity route = new RoutesEntity();
-    private final GpsPingsEntity ping = new GpsPingsEntity();
+    private final GpsPingDTO ping = new GpsPingDTO();
     private final LocalDateTime now = LocalDateTime.now(TAIPEI);
 
     @BeforeEach
@@ -104,7 +103,7 @@ class RoutePlanLivePathTest {
         ping.setLng(DRIVER_POSITION[0]);
         ping.setLat(DRIVER_POSITION[1]);
         ping.setTimestamp(now.minusSeconds(2));
-        when(gps.findTopByDriverIdOrderByTimestampDesc(2L)).thenReturn(Optional.of(ping));
+        when(gps.findLatestTrackingPosition(2L)).thenReturn(Optional.of(ping));
 
         var road = new OsrmRouteResponse.Route();
         road.setDistance(1500);

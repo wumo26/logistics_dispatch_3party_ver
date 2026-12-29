@@ -108,6 +108,25 @@ class ReportOutcomesServiceTest {
         assertEquals(OrderStatus.PENDING_CONFIRM.name(), result.orders().getFirst().status());
     }
 
+    @Test void reportsRecordedOutcomesBeforeTheStoreCloses() {
+        var completed = order(1, 1, day, OrderStatus.COMPLETED);
+        deliver(completed, 1, 10, 0, 0, 0, 17);
+        order(2, 1, day, OrderStatus.IN_DELIVERY);
+        var unsigned = order(3, 2, day, OrderStatus.NO_SIGNATURE);
+        noSignature(unsigned, 3);
+
+        var result = service.outcomes(range, null, day.atTime(17, 30), true);
+        assertEquals(2, result.delivery().dueOrders());
+        assertEquals(1, result.delivery().fullOrders());
+        assertEquals(50, result.delivery().fullDeliveryRate());
+        assertEquals(100, result.warehouses().getFirst().delivery().fullDeliveryRate());
+        assertEquals(1, result.warehouses().getFirst().delivery().dueOrders());
+        assertEquals(2, result.daily().getFirst().dueOrders());
+        assertEquals(1, result.daily().getFirst().fullOrders());
+        assertEquals(1, result.problems().noSignatureOrders());
+        assertTrue(result.orders().stream().noneMatch(row -> row.due()));
+    }
+
     @Test void returnsOrderLoadingNotesSeparatelyFromProductAndOrderCreationNotes() {
         var original = order(1, 1, day, OrderStatus.LOADED);
         original.setLoadedAt(day.atTime(8, 0));

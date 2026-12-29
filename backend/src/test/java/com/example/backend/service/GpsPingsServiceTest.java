@@ -10,6 +10,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -37,6 +38,8 @@ class GpsPingsServiceTest {
             return ping;
         });
         when(gpsPings.findLatestForEachDriverSince(any())).thenAnswer(invocation -> List.of(savedReports.getLast()));
+        when(gpsPings.findTopByDriverIdOrderByTimestampDesc(DRIVER_ID))
+                .thenAnswer(invocation -> Optional.of(savedReports.getLast()));
         when(drivers.existsById(DRIVER_ID)).thenReturn(true);
         when(attendance.isGpsUploadAllowed(DRIVER_ID)).thenReturn(true);
 
@@ -50,6 +53,8 @@ class GpsPingsServiceTest {
 
             TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
             assertEquals(simulated.getId(), service.findLatestFleetPositions().getFirst().getId());
+            assertEquals(simulated, service.findLatestTrackingPosition(DRIVER_ID).orElseThrow());
+            assertEquals(simulated, service.findCurrentPosition(DRIVER_ID));
             assertEquals(simulated, service.findCurrentSimulatedPosition(DRIVER_ID).orElseThrow());
             assertTrue(service.findCurrentSimulatedPosition(DRIVER_ID + 1).isEmpty());
 
@@ -60,6 +65,7 @@ class GpsPingsServiceTest {
 
             service.releaseSimulatedPing(DRIVER_ID);
             assertEquals(real.getId(), service.findLatestFleetPositions().getFirst().getId());
+            assertEquals(real.getId(), service.findLatestTrackingPosition(DRIVER_ID).orElseThrow().getId());
             assertTrue(service.findCurrentSimulatedPosition(DRIVER_ID).isEmpty());
         } finally {
             TransactionSynchronizationManager.clearSynchronization();

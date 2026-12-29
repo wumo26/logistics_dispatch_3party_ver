@@ -441,16 +441,21 @@ describe('ReportHistory links from the supervisor summary', () => {
     expect(page.exceptionRows(data).map((row: any) => row.exceptionId)).toEqual([3]);
     page.metric.set('open');
     expect(page.exceptionRows(data).map((row: any) => row.exceptionId)).toEqual([1, 2, 3]);
-    expect(page.exceptionTypeLabel('SHORTAGE')).toBe('交貨差異回報');
-    expect(page.exceptionTypeLabel('DAMAGE')).toBe('交貨差異回報');
+    expect(page.exceptionTypeLabel('SHORTAGE')).toBe('貨物短缺');
+    expect(page.exceptionTypeLabel('DAMAGE')).toBe('貨損');
+    expect(page.exceptionTypeLabel('SHORTAGE_AND_DAMAGE')).toBe('貨損及短缺');
   });
-  it('filters delivery details by the same due and no-signature flags as the graph', () => {
+  it('lists recorded outcomes before the receiving cutoff in the details and export', () => {
     const page = open({sheet: 'delivery-quality', metric: 'no-signature'}) as any;
-    const data = report([row(1), row(2, {noSignature: true, full: false}),
-      row(3, {noSignature: true, full: false, due: false})]);
-    expect(page.outcomeRows(data).map((r: ReportOrderOutcomeDto) => r.orderId)).toEqual([2]);
+    const data = report([row(1, {due: false}), row(2, {status: 'NO_SIGNATURE', delivered: false, noSignature: true, full: false}),
+      row(3, {status: 'NO_SIGNATURE', delivered: false, noSignature: true, full: false, due: false}),
+      row(4, {status: 'IN_DELIVERY', delivered: false, full: false, due: false})]);
+    expect(page.outcomeRows(data).map((r: ReportOrderOutcomeDto) => r.orderId)).toEqual([2, 3]);
     page.metric.set('full');
     expect(page.outcomeRows(data).map((r: ReportOrderOutcomeDto) => r.orderId)).toEqual([1]);
+    expect(page.deliveryOutcomeExportRows(data)[1][1]).toBe('O-1');
+    page.metric.set('');
+    expect(page.outcomeRows(data).map((r: ReportOrderOutcomeDto) => r.orderId)).toEqual([1, 2, 3]);
   });
 
   it('drills into overdue unfinished orders and keeps a late completed order in the same history', () => {
@@ -486,6 +491,21 @@ describe('ReportHistory links from the supervisor summary', () => {
     expect(page.exceptionRows(data).map((row: any) => row.exceptionId)).toEqual([3]);
     page.metric.set('');
     expect(page.exceptionRows(data).map((row: any) => row.exceptionId)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('opens the delivery discrepancy report and exports its three case types', () => {
+    const page = open({sheet: 'exceptions', metric: 'all-delivery-discrepancies'}) as any;
+    const data = {orders: [], exceptions: {cases: [
+      {exceptionId: 1, type: 'SHORTAGE', status: 'OPEN'},
+      {exceptionId: 2, type: 'DAMAGE', status: 'CLOSED'},
+      {exceptionId: 3, type: 'SHORTAGE_AND_DAMAGE', status: 'CLOSED'},
+      {exceptionId: 4, type: 'LOADING_MISMATCH', status: 'CLOSED'},
+      {exceptionId: 5, type: 'NO_SIGNATURE', status: 'OPEN'},
+    ]}};
+    expect(page.metric()).toBe('all-delivery-discrepancies');
+    expect(page.exceptionRows(data).map((row: any) => row.exceptionId)).toEqual([1, 2, 3]);
+    expect(page.exceptionExportRows(data).slice(1).map((row: unknown[]) => row[1]))
+      .toEqual(['貨物短缺', '貨損', '貨損及短缺']);
   });
 
   const loadingCaseReport = () => ({orders: [

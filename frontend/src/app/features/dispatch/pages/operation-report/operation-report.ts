@@ -64,7 +64,6 @@ export class OperationReport implements OnInit, OnDestroy {
   readonly delivery = computed(() => this.outcomes()?.delivery ?? null);
   readonly fleet = computed(() => this.operationalData()?.performance?.fleet ?? null);
   readonly recovery = computed(() => this.outcomes()?.recovery ?? null);
-  readonly warehouseSummary = computed(() => this.outcomes()?.loading ?? null);
 
   readonly exceptionCases = computed(() => {
     const rows = this.operationalData()?.exceptions?.['cases'];
@@ -90,16 +89,18 @@ export class OperationReport implements OnInit, OnDestroy {
     const rows = this.exceptionCases();
     const outcomes = this.outcomes();
     if (!rows && !outcomes) return null;
-    return [...CUMULATIVE_ISSUE_CATEGORIES.map(item => ({
-      label: item.label, icon: item.icon, metric: item.id, sheet: 'exceptions', unit: '件',
-      value: rows ? rows.filter(row => matchesReportCase(row, item.id)).length : null,
-    } as IssueTile)), {label: '未結訂單異常', icon: 'pending_actions', metric: 'overdue-unsettled',
-      sheet: 'delivery-quality', unit: '件',
-      value: outcomes ? outcomes.orders.filter(isOverdueUnsettledOrder).length : null}];
+    return [
+      ...CUMULATIVE_ISSUE_CATEGORIES.map<IssueTile>(({id, label, icon}) => ({
+        label, icon, metric: id, sheet: 'exceptions', unit: '件',
+        value: rows ? rows.filter(row => matchesReportCase(row, id)).length : null,
+      })),
+      {label: '未結訂單異常', icon: 'pending_actions', metric: 'overdue-unsettled', sheet: 'delivery-quality', unit: '件',
+        value: outcomes ? outcomes.orders.filter(isOverdueUnsettledOrder).length : null},
+    ];
   });
   readonly issueTotal = computed(() => {
     const tiles = this.issueTiles();
-    return tiles?.length === 3 && tiles.every(tile => tile.value !== null)
+    return tiles?.every(tile => tile.value !== null)
       ? tiles.reduce((sum, tile) => sum + tile.value!, 0) : null;
   });
 
@@ -219,7 +220,7 @@ export class OperationReport implements OnInit, OnDestroy {
   protected openWarehouse(warehouseId: number | null): void {
     const dates = this.periodDates();
     void this.router.navigate(['/dispatch/history'], {queryParams: {
-      from: this.toDateString(dates.start), to: this.toDateString(dates.end), sheet: 'loading-quality',
+      from: this.toDateString(dates.start), to: this.toDateString(dates.end), sheet: 'delivery-quality',
       ...(warehouseId === null ? {} : {warehouseId}),
     }});
   }

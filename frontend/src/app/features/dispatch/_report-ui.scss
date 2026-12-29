@@ -1,7 +1,16 @@
 // Shared report UI from logistics-dispatch, scoped to the imported report pages.
+:where(app-operation-report, app-report-history, .dispatch-report-dialog),
+.mat-datepicker-content:has(.mat-calendar.dispatch-report-dialog) {
+  --panel: #141617;
+}
+
+// Material puts panelClass on mat-calendar and paints the popup on its parent.
+.mat-datepicker-content:has(.mat-calendar.dispatch-report-dialog) {
+  --mat-datepicker-calendar-container-background-color: var(--panel);
+}
+
 :where(app-operation-report, app-report-history, .dispatch-report-dialog) {
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --panel: #141617;
   --surface: #1d2021;
   --surface-subtle: #111314;
   --surface-active: #262a2b;
@@ -783,8 +792,13 @@
   }
 }
 .dispatch-layout.is-light-theme :where(app-operation-report, app-report-history),
-.dispatch-report-dialog.is-light-theme {
+.dispatch-report-dialog.is-light-theme,
+.mat-datepicker-content:has(.mat-calendar.dispatch-report-dialog.is-light-theme) {
   --panel: #ffffff;
+}
+
+.dispatch-layout.is-light-theme :where(app-operation-report, app-report-history),
+.dispatch-report-dialog.is-light-theme {
   --surface: #f4f8f6;
   --surface-subtle: #f8fbf9;
   --surface-active: #e6f0ec;
